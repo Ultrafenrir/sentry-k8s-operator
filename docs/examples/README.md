@@ -80,6 +80,13 @@ The examples intentionally use `Retain`. Adoption, Standby, `DeleteProject`, sam
 invalid updates, missing references, and explicit owned-child deletion are separate operational
 recipes in [lifecycle and failure scenarios](scenarios.md).
 
+Set `codeMappings.<name>.importCodeowners: true` only after the selected GitHub or GitHub
+Enterprise installation can read the repository's `CODEOWNERS` file. The focused
+[CODEOWNERS lifecycle recipe](scenarios.md#codeowners-import-update-disable-and-cleanup) covers
+create, provider-file update, disable, re-enable, failure diagnosis, and finalizer cleanup. The
+main project examples leave import disabled so they remain usable with repositories that do not
+have a `CODEOWNERS` file.
+
 ### Monitor resources
 
 The [24.7.1 Cron example](sentry-24.7.1/cron-monitor.yaml) uses an interval; the
@@ -158,4 +165,5 @@ monitor. Use the following focused sections before changing lifecycle or connect
 - [Physical create/update/delete/restart acceptance matrix](../acceptance-runbook.md#lifecycle-matrix)
 
 Copyable patches and expected conditions for Retain/recreate, Adopt, missing references, invalid
-updates, and safe deletion are collected in [lifecycle and failure scenarios](scenarios.md).
+updates, CODEOWNERS synchronization, and safe deletion are collected in
+[lifecycle and failure scenarios](scenarios.md).

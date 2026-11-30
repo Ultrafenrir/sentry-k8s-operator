@@ -24,6 +24,7 @@ import (
 	"errors"
 	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
@@ -309,12 +310,7 @@ func (e *Engine) reconcileOne(ctx context.Context, input Input, desired Desired,
 }
 
 func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key string, desired Desired, current binding.CodeMappingBinding, items []Codeowners) (binding.CodeMappingBinding, error) {
-	var exact []Codeowners
-	for _, item := range items {
-		if item.CodeMappingID == current.ExternalIdentity {
-			exact = append(exact, item)
-		}
-	}
+	exact := codeownersForMapping(items, current.ExternalIdentity)
 	if len(exact) > 1 {
 		return current, ErrOwnershipLost
 	}
@@ -345,6 +341,11 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 	if err != nil {
 		return current, err
 	}
+	// Sentry's ProjectCodeOwners serializer trims leading and trailing whitespace from
+	// the provider file. Normalize before hashing, mutation, and read-after-write so a
+	// conventional final newline does not create a false verification failure or an
+	// endless update loop.
+	source.Raw = strings.TrimSpace(source.Raw)
 	contentHash := hashString(source.Raw)
 	if current.CodeownersIdentity != "" {
 		if len(exact) != 1 || exact[0].Identity != current.CodeownersIdentity {
@@ -367,9 +368,6 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 		current.CodeownersContentHash = contentHash
 		return current, nil
 	}
-	if len(exact) != 0 {
-		return current, ErrOwnershipLost
-	}
 	operationKey := "codeowners:create:" + input.Organization + ":" + input.ProjectSlug + ":" + key
 	hash := hashString(current.ExternalIdentity + "\x00" + source.Raw)
 	operation, found, err := e.Journal.Load(ctx, operationKey)
@@ -381,11 +379,7 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 		if err != nil {
 			return current, err
 		}
-		for _, item := range fresh {
-			if item.CodeMappingID == current.ExternalIdentity {
-				exact = append(exact, item)
-			}
-		}
+		exact = codeownersForMapping(fresh, current.ExternalIdentity)
 		if len(exact) == 1 && exact[0].Raw == source.Raw && operation.Phase != sentryapi.OperationPlanned {
 			if operation.IdempotencyHash != hash {
 				return current, ErrOwnershipLost
@@ -401,6 +395,9 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 			current.CodeownersIdentity, current.CodeownersContentHash = exact[0].Identity, contentHash
 			return current, nil
 		}
+		if len(exact) != 0 {
+			return current, ErrOwnershipLost
+		}
 		if operation.Phase == sentryapi.OperationSubmitted {
 			return current, ErrRecoveryPending
 		}
@@ -415,6 +412,9 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 			operation = next
 		}
 	} else {
+		if len(exact) != 0 {
+			return current, ErrOwnershipLost
+		}
 		operation = sentryapi.Operation{Key: operationKey, Kind: "CreateCodeowners", LocalResource: input.ProjectSlug + "/" + key, IdempotencyHash: hash, Phase: sentryapi.OperationPlanned, Revision: 1}
 		if err := e.Journal.CompareAndSwap(ctx, 0, operation); err != nil {
 			return current, err
@@ -444,6 +444,16 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 	}
 	current.CodeownersIdentity, current.CodeownersContentHash = created.Identity, contentHash
 	return current, nil
+}
+
+func codeownersForMapping(values []Codeowners, mappingID string) []Codeowners {
+	var result []Codeowners
+	for _, item := range values {
+		if item.CodeMappingID == mappingID {
+			result = append(result, item)
+		}
+	}
+	return result
 }
 
 func (e *Engine) deleteOne(ctx context.Context, input Input, current binding.CodeMappingBinding, mappings []Remote, codeowners []Codeowners) error {

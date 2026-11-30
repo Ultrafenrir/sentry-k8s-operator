@@ -456,6 +456,64 @@ func TestListOperationsReturnsValidatedProtectedJournals(t *testing.T) {
 	}
 }
 
+func TestDeleteProjectOperationsRemovesAllProjectPhasesOnlyAfterRemoteAbsence(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ctx := context.Background()
+	write := func(key string, phase sentryapi.OperationPhase) {
+		t.Helper()
+		operation := sentryapi.Operation{Key: key, Kind: "AcceptanceMutation", LocalResource: "checkout/item", IdempotencyHash: "abcd", Phase: sentryapi.OperationPlanned, Revision: 1}
+		if err := store.CompareAndSwap(ctx, 0, operation); err != nil {
+			t.Fatal(err)
+		}
+		if phase == sentryapi.OperationPlanned {
+			return
+		}
+		operation.Phase, operation.Revision = sentryapi.OperationSubmitted, 2
+		if err := store.CompareAndSwap(ctx, 1, operation); err != nil {
+			t.Fatal(err)
+		}
+		if phase == sentryapi.OperationSubmitted {
+			return
+		}
+		operation.Phase, operation.Revision = sentryapi.OperationVerified, 3
+		if err := store.CompareAndSwap(ctx, 2, operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targets := []struct {
+		key   string
+		phase sentryapi.OperationPhase
+	}{
+		{"code-mappings:create:company:checkout:source", sentryapi.OperationSubmitted},
+		{"codeowners:create:company:checkout:source", sentryapi.OperationVerified},
+		{"client-keys:create:company:checkout:browser:1", sentryapi.OperationPlanned},
+		{"alerts:ensure:company:checkout:latency", sentryapi.OperationSubmitted},
+	}
+	for _, target := range targets {
+		write(target.key, target.phase)
+	}
+	otherProject := "codeowners:create:company:other:source"
+	otherOrganization := "codeowners:create:other:checkout:source"
+	write(otherProject, sentryapi.OperationVerified)
+	write(otherOrganization, sentryapi.OperationVerified)
+
+	removed, err := store.DeleteProjectOperations(ctx, "company", "checkout")
+	if err != nil || removed != len(targets) {
+		t.Fatalf("removed=%d err=%v", removed, err)
+	}
+	for _, target := range targets {
+		if _, found, err := store.Load(ctx, target.key); err != nil || found {
+			t.Fatalf("target %s found=%t err=%v", target.key, found, err)
+		}
+	}
+	for _, key := range []string{otherProject, otherOrganization} {
+		if _, found, err := store.Load(ctx, key); err != nil || !found {
+			t.Fatalf("unrelated %s found=%t err=%v", key, found, err)
+		}
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	scheme := runtime.NewScheme()

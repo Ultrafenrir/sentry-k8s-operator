@@ -181,6 +181,53 @@ func (s *Store) ListOperations(ctx context.Context) ([]sentryapi.Operation, erro
 	return result, nil
 }
 
+// DeleteProjectOperations removes every mutation journal scoped to one project after the
+// caller has verified that DeleteProject completed and the remote project is absent. At that
+// point even a Submitted child mutation cannot still own a live remote object, so retaining it
+// would only leak protected state and block a future deliberate project with the same slug.
+func (s *Store) DeleteProjectOperations(ctx context.Context, organization, projectSlug string) (int, error) {
+	if organization == "" || projectSlug == "" || strings.ContainsAny(organization+projectSlug, ":\r\n\x00") {
+		return 0, ErrInvalidRecord
+	}
+	prefixes := []string{
+		"alerts:ensure:" + organization + ":" + projectSlug + ":",
+		"alerts:update:" + organization + ":" + projectSlug + ":",
+		"alerts:toggle:" + organization + ":" + projectSlug + ":",
+		"alerts:delete:" + organization + ":" + projectSlug + ":",
+		"client-keys:create:" + organization + ":" + projectSlug + ":",
+		"code-mappings:create:" + organization + ":" + projectSlug + ":",
+		"codeowners:create:" + organization + ":" + projectSlug + ":",
+	}
+	secrets := &corev1.SecretList{}
+	if err := s.Client.List(ctx, secrets, client.InNamespace(s.Namespace), client.MatchingLabels{recordTypeLabel: recordOperation}); err != nil {
+		return 0, err
+	}
+	removed := 0
+	for index := range secrets.Items {
+		secret := &secrets.Items[index]
+		var operation sentryapi.Operation
+		if err := decodeSecret(secret, recordOperation, &operation); err != nil || validateOperation(operation) != nil {
+			return removed, ErrInvalidRecord
+		}
+		matched := false
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(operation.Key, prefix) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		resourceVersion := secret.ResourceVersion
+		if err := s.Client.Delete(ctx, secret, client.Preconditions{ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
 func validateOperation(operation sentryapi.Operation) error {
 	if operation.Key == "" || len(operation.Key) > 1024 || operation.Kind == "" || len(operation.Kind) > 128 || operation.LocalResource == "" || len(operation.LocalResource) > 512 || strings.ContainsAny(operation.Key+operation.Kind+operation.LocalResource, "\r\n\x00") || operation.Revision <= 0 {
 		return ErrInvalidRecord

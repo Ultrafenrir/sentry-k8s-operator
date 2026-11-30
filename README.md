@@ -162,6 +162,31 @@ The examples deliberately use every public kind. The 24.7.1 set avoids modern-on
 inputs, project security settings, Client Key/DSN management, ownership rules, symbol sources, and
 code mappings. See the complete reference before enabling destructive `DeleteProject` behavior.
 
+### Find an example by feature
+
+Use this table when the Kubernetes kind is known but the configuration block is not. A link to a
+versioned file means that the file is a schema-valid representative example, not that every value
+is safe to copy unchanged into another organization.
+
+| Feature | 24.7.1 example | 26.10.1 example or recipe |
+| --- | --- | --- |
+| Token, organization, compatibility, adoption policy, and integration catalogs | [Connection](docs/examples/sentry-24.7.1/connection.yaml) | [Connection](docs/examples/sentry-26.10.1/connection.yaml) |
+| Project create, settings, filters, PII, grouping, and notifications | [Project](docs/examples/sentry-24.7.1/project.yaml) | [Project](docs/examples/sentry-26.10.1/project.yaml) |
+| Client Keys, rotation, loader options, and public DSN output | [Project](docs/examples/sentry-24.7.1/project.yaml) | [Project](docs/examples/sentry-26.10.1/project.yaml) |
+| Team access, issue ownership, symbol sources, and code mappings | [Project](docs/examples/sentry-24.7.1/project.yaml) | [Project](docs/examples/sentry-26.10.1/project.yaml) |
+| CODEOWNERS import, update, disable, re-enable, and cleanup | Supported by the same code-mapping schema | [Focused lifecycle recipe](docs/examples/scenarios.md#codeowners-import-update-disable-and-cleanup) |
+| Reusable issue and metric alerts | [Legacy policy](docs/examples/sentry-24.7.1/alert-policy.yaml) | [Modern policy](docs/examples/sentry-26.10.1/alert-policy.yaml) |
+| Project-local alert composition | Same schema as a policy | [Project-local log alert](docs/examples/sentry-26.10.1/project.yaml) |
+| Slack, PagerDuty, email, and GitHub issue actions | [Email, Slack, and PagerDuty](docs/examples/sentry-24.7.1/alert-policy.yaml) | [Email, Slack, PagerDuty, and GitHub](docs/examples/sentry-26.10.1/alert-policy.yaml) |
+| Interval and crontab Cron Monitors | [Interval](docs/examples/sentry-24.7.1/cron-monitor.yaml) | [Crontab and timezone](docs/examples/sentry-26.10.1/cron-monitor.yaml) |
+| Uptime request, Secret inputs, and assertions | Unsupported; rejected before mutation | [Uptime Monitor](docs/examples/sentry-26.10.1/uptime-monitor.yaml) |
+| Retain/recreate, Adopt, Standby, deletion, and invalid input recovery | [Lifecycle and failure recipes](docs/examples/scenarios.md) | [Lifecycle and failure recipes](docs/examples/scenarios.md) |
+
+For accepted enum values and omitted-versus-empty behavior, use the
+[field reference](docs/configuration.md). For proof of what was exercised against live Sentry, use
+the [acceptance report](docs/acceptance-report.md); example presence alone is not acceptance
+evidence.
+
 ### Common workflows and failure examples
 
 | Task | Copyable recipe | Expected Kubernetes-visible result |

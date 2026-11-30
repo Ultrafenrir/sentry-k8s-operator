@@ -492,6 +492,11 @@ func (r *SentryProjectReconciler) reconcileDelete(ctx context.Context, resource 
 			r.Recorder.Eventf(resource, nil, corev1.EventTypeWarning, "RemoteDeletionSkipped", "FinalizerReleased", "The Kubernetes resource was deleted, but no Sentry project was deleted because remote ownership was never verified.")
 		}
 	}
+	if resource.Spec.Lifecycle.OnDelete == sentryconfigurationv1alpha1.OnDeleteDeleteProject {
+		if _, err := r.Bindings.DeleteProjectOperations(ctx, connection.Spec.Organization, resource.Name); err != nil {
+			return r.reportFailure(ctx, resource, "ProtectedStateCleanupFailed", "The remote project is absent, but protected operation journal cleanup failed. The finalizer will retry local cleanup without issuing another remote delete.")
+		}
+	}
 	return ctrl.Result{}, r.removeFinalizer(ctx, resource)
 }
 

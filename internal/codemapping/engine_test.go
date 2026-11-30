@@ -19,6 +19,7 @@ package codemapping
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
@@ -103,6 +104,35 @@ func TestEngineRecoversLostMappingCreateAndRejectsUnjournaledExactTuple(t *testi
 	}
 }
 
+func TestEngineNormalizesProviderCodeownersAndRecoversUnpersistedCreate(t *testing.T) {
+	adapter := newFakeAdapter()
+	adapter.normalizeCodeowners = true
+	adapter.source.Raw = "\n  src/* @acme/backend\n"
+	journal := &fakeJournal{values: map[string]sentryapi.Operation{}}
+	input := testInput(func(context.Context) error { return nil })
+	engine := &Engine{Adapter: adapter, Journal: journal}
+
+	created := engine.Reconcile(context.Background(), input)
+	if err := created.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := adapter.codeowners[0].Raw; got != "src/* @acme/backend" {
+		t.Fatalf("created CODEOWNERS raw=%q", got)
+	}
+
+	// Simulate a process or Kubernetes persistence failure after both remote creates
+	// were verified but before their protected project binding was stored. The durable
+	// journals must recover the exact remote pair without a second mutation.
+	recovered := engine.Reconcile(context.Background(), input)
+	if err := recovered.Err(); err != nil {
+		t.Fatal(err)
+	}
+	binding := recovered.Bindings["checkout"]
+	if binding.ExternalIdentity != "mapping-1" || binding.CodeownersIdentity != "codeowners-1" || adapter.mappingCreates != 1 || adapter.codeownersCreates != 1 {
+		t.Fatalf("recovered=%#v adapter=%#v", recovered, adapter)
+	}
+}
+
 func testInput(authorize Authorization) Input {
 	return Input{Organization: "company", ProjectSlug: "checkout", ProjectIdentity: "project-1", ProjectUID: "uid-1", Authorize: authorize, Desired: map[string]Desired{"checkout": {IntegrationAlias: "github", Provider: "github", IntegrationName: "acme", RepositoryAlias: "checkout", RepositoryName: "acme/checkout", StackRoot: "/", SourceRoot: "src", DefaultBranch: "main", ImportCodeowners: true}}}
 }
@@ -113,6 +143,7 @@ type fakeAdapter struct {
 	mappings                                                []Remote
 	codeowners                                              []Codeowners
 	source                                                  CodeownersSource
+	normalizeCodeowners                                     bool
 	mappingCreates, mappingUpdates, mappingDeletes          int
 	codeownersCreates, codeownersUpdates, codeownersDeletes int
 }
@@ -165,12 +196,18 @@ func (f *fakeAdapter) ListCodeowners(context.Context, string, string) ([]Codeown
 }
 func (f *fakeAdapter) CreateCodeowners(_ context.Context, _, _, mappingID, raw string) (Codeowners, error) {
 	f.codeownersCreates++
+	if f.normalizeCodeowners {
+		raw = strings.TrimSpace(raw)
+	}
 	value := Codeowners{Identity: "codeowners-1", Raw: raw, CodeMappingID: mappingID}
 	f.codeowners = append(f.codeowners, value)
 	return value, nil
 }
 func (f *fakeAdapter) UpdateCodeowners(_ context.Context, _, _, identity, mappingID, raw string) (Codeowners, error) {
 	f.codeownersUpdates++
+	if f.normalizeCodeowners {
+		raw = strings.TrimSpace(raw)
+	}
 	value := Codeowners{Identity: identity, Raw: raw, CodeMappingID: mappingID}
 	for index := range f.codeowners {
 		if f.codeowners[index].Identity == identity {

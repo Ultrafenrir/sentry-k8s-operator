@@ -1,9 +1,13 @@
 # Project status
 
 The repository is an alpha Sentry operator with five public CRDs: `SentryConnection`,
-`SentryProject`, `SentryAlertPolicy`, `SentryCronMonitor`, and `SentryUptimeMonitor`. The controller supports project lifecycle, DSN publication, selected project
-settings, Slack and PagerDuty destination resolution, and version-pinned legacy or modern Sentry
-alert adapters.
+`SentryProject`, `SentryAlertPolicy`, `SentryCronMonitor`, and `SentryUptimeMonitor`. The controller
+supports guarded project create/adopt/retain/delete lifecycles; project behavior, filtering, PII,
+grouping, notification, security, access, ownership, symbol, code-mapping, CODEOWNERS, Client Key,
+and DSN configuration; reusable and project-local typed alerts; Cron Monitors; and modern Uptime
+Monitors. Slack, PagerDuty, GitHub, and GitHub Enterprise references are resolved through readable
+connection catalogs. Exact support differences are selected by the `24.7.1` or `26.10.1`
+compatibility profile rather than guessed from a Sentry version range.
 
 PagerDuty resolution is deliberately installation-neutral. Administrators install the integration
 and add services in Sentry; the connection catalog only names those existing objects. A protected

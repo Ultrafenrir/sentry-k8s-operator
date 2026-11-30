@@ -628,7 +628,11 @@ primary team or appear in `grantAccess`. `fallthrough` is `AllMembers` or `NoOne
 `autoAssignment` is `IssueOwner`, `SuspectCommits`, or `Disabled`.
 
 Code mappings select aliases from `SentryConnection.spec.integrations.sourceCode`. Enabling
-`importCodeowners` also owns the corresponding Sentry CODEOWNERS child.
+`importCodeowners` also owns the corresponding Sentry CODEOWNERS child. Provider content is
+normalized at the Sentry serialization boundary so a conventional final newline does not cause a
+false drift loop. Setting the field back to `false` removes only the owned CODEOWNERS child and
+keeps the mapping. See the
+[complete lifecycle recipe](examples/scenarios.md#codeowners-import-update-disable-and-cleanup).
 
 ### Project-local destinations and alerts
 
@@ -771,6 +775,12 @@ Do not edit or decode them during normal operation. Successful steady state prun
 and obsolete revision journals after the protected binding is durable. Planned, submitted, or
 definitively failed intents are retained until exact read-after-write evidence makes retry or
 cleanup safe; they are never removed merely to reduce a Secret count.
+
+After `DeleteProject` has verified that the remote project is absent, the finalizer removes every
+project-scoped operation journal before releasing the CR. If that local cleanup fails, the
+finalizer retries cleanup without issuing another remote project delete. `Retain` does not apply
+this project-wide cleanup because the remote project still exists and may need bounded recovery
+evidence for explicitly managed children.
 
 The operator does not create one audit Secret per event. External mutations emit structured
 `mutation-audit` log entries with `component`, `action`, `outcome`, `reason`, `localResource`, and

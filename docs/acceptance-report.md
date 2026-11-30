@@ -61,7 +61,7 @@ not supported.
 | `SentryProject` identity | Managed create, guarded Adopt, Reject, Standby, pause, drift repair, immutable team protection. | Missing connection/team, ownership conflict, protected remote disappearance, ambiguous create response, definitive 4xx, and valid-to-invalid-to-valid references. | `Retain` plus same-resource reclaim and `DeleteProject` passed on both pinned versions; invalid and externally missing projects deleted without manual finalizer removal. |
 | Project settings | Behavior, filters, PII, grouping, symbolication, email subject prefix/template, digest, security token/header, TLS verification, source fetching, ownership rules, access grants, and all documented custom symbol sources. | Schema and cross-field invalid values, missing Secret inputs, missing teams, incompatible modern fields, deliberate remote drift, and remote child loss. | Omitted blocks remained unmanaged; explicit empty maps removed only operator-owned children. |
 | Client Keys and DSN | Default/existing and managed keys, rotation revision, active state, rate limits, loader settings, single publisher, DSN fallback. | Missing existing key, duplicate publisher, missing inputs, and remote drift. | Explicit removal preserved Sentry's unmanaged default key; Retain removed namespace-local output; chart RBAC can delete only the fixed `sentry-dsn` Secret name. |
-| Code mappings | Create, update, delete/re-add, repository alias resolution, remote loss, and drift on both versions. | Missing installation/repository and externally deleted mapping produced exact field and operation diagnostics. | Completed operation journals stayed bounded. |
+| Code mappings and CODEOWNERS | Mapping create, update, delete/re-add, repository alias resolution, remote loss, and drift on both versions; provider-backed CODEOWNERS create/update/disable/re-enable on 26.10.1. | Missing installation/repository/file, provider request failure, and externally deleted mapping produced exact field and operation diagnostics. | Normal project deletion removed CODEOWNERS, mapping, remote project, and only that project's operation journals after verified remote absence. |
 | `SentryAlertPolicy` and project-local alerts | Complete supported issue/metric action, filter, trigger, frequency, threshold, severity, destination, and owner matrices on both profiles; modern run reached 34 of 34 alerts ready. | Missing connection/team/destination, incompatible field, local/policy conflict, invalid selector, external deletion, stale pair, and invalid-to-valid update. | Disable, detach/reattach, explicit removal, policy deletion/recreation, shared-workflow cleanup, adoption, finalizer behavior, and no-duplicate recovery. |
 | `SentryCronMonitor` | Interval and crontab/timezone, owner, thresholds, enable/disable, remote drift repair. | Missing/not-ready project, missing owner team, invalid schedule/timezone, and correction. | `Retain` and asynchronous `Delete` passed on both profiles; deletion retained protection through a continuous verified-absence window. |
 | `SentryUptimeMonitor` | Every supported method and assertion type, Secret-backed headers/body, environment, interval/timeout, response capture, thresholds, owner, enable/disable, drift repair. | Missing project/team/Secret/key, unsafe URL, invalid method/body/timeout/assertion, remote deletion, and correction. | `Retain` and `Delete` passed on 26.10.1. A 24.7.1 object reported `SpecIncompatible` and deleted normally without mutation. |
@@ -126,8 +126,11 @@ Kubernetes Secrets are limited to durable records that must survive restart:
 
 Verified alert journals are pruned after durable binding persistence. Uncertain journals survive
 restart so the operator can verify before retrying. The final accepted count was eight; it stayed
-eight through a live alert update/restore and restart. Secret values were not used as acceptance
-output and must never be copied into an evidence report.
+eight through a live alert update/restore and restart. A provider-backed CODEOWNERS lifecycle
+temporarily added two project journals and normal `DeleteProject` cleanup returned the count from
+ten to exactly eight. It also removed four journals left by pre-fix acceptance projects after those
+same slugs completed a fresh verified lifecycle; no Secret or finalizer was removed manually.
+Secret values were not used as acceptance output and must never be copied into an evidence report.
 
 ## Automated verification
 
@@ -157,13 +160,11 @@ The following are deliberately not represented as fully controlled end-to-end ou
   third-party integration installation are Sentry or provider responsibilities. The operator
   acceptance verifies the saved Sentry destination/action configuration.
 - CODEOWNERS mapping create/update/delete, missing-reference diagnostics, request failure, and
-  recovery were physically proven on both profiles. Successful `fetch-codeowners` against a real
-  GitHub or GitHub Enterprise provider still requires a functioning Sentry source integration and
-  a repository containing CODEOWNERS. The deliberately nonfunctional local provider correctly
-  returned an actionable `ServerError (HTTP 500)` and recovered when import was disabled; the
-  successful lifecycle is covered by the adapter test double, not falsely reported here as live
-  provider evidence.
-
-That final CODEOWNERS provider dependency is the only remaining gap between the completed operator
-acceptance matrix and a literal claim that every external service also completed its own successful
-side effect.
+  recovery were physically proven on both profiles. The successful provider path was additionally
+  exercised through a real Sentry 26 GitHub Enterprise integration backed by a loopback-only HTTPS
+  implementation of the GitHub Contents API. Sentry fetched the file, the operator created exactly
+  one mapping and one Project Code Owners object, updated it after provider content changed,
+  removed and recreated it when import was toggled, and removed the project, mapping, CODEOWNERS,
+  and project-scoped journals through the normal finalizer. The provider recorded zero unauthorized
+  and zero unexpected requests. This proves the operator-to-Sentry-to-provider contract without
+  claiming that the operator installs or operates a customer's external GitHub integration.

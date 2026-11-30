@@ -187,6 +187,62 @@ removes the finalizer after releasing protected ownership while keeping a verifi
 that never reached a verified remote mutation does not wait for an unrelated project or team input
 to become valid.
 
+## CODEOWNERS import, update, disable, and cleanup
+
+CODEOWNERS import requires an installed GitHub or GitHub Enterprise integration that Sentry can
+use to read the selected repository. Declare readable aliases on the connection; do not put a
+provider token in the CR:
+
+```yaml
+spec:
+  integrations:
+    sourceCode:
+      installations:
+        - name: company-github
+          provider: github
+          sentryName: Company GitHub
+          repositories:
+            - name: checkout
+              sentryName: company/checkout
+```
+
+Reference those aliases from the project:
+
+```yaml
+spec:
+  codeMappings:
+    checkout-source:
+      integration: company-github
+      repository: checkout
+      stackRoot: /app
+      sourceRoot: src
+      defaultBranch: main
+      importCodeowners: true
+```
+
+The operator first verifies one code mapping, asks Sentry to fetch the repository file through the
+installed provider, and then verifies one matching Project Code Owners object. A successful result
+is `CodeMappingsReady=True/CodeMappingsReady`, the named mapping has `state: Ready`, and the project
+remains `Ready=True/ProjectVerified`. Provider APIs commonly trim leading or trailing whitespace;
+the operator normalizes that boundary before hashing and read-after-write verification.
+
+Use the following lifecycle checks when enabling the feature:
+
+1. Change the provider repository's `CODEOWNERS` file. The next reconciliation must update the
+   existing Sentry object rather than create a duplicate.
+2. Set `importCodeowners: false`. The owned Project Code Owners object is deleted while the code
+   mapping remains Ready.
+3. Set `importCodeowners: true` again. Exactly one Project Code Owners object is recreated.
+4. Remove the named mapping or delete the project CR. The operator removes the owned Project Code
+   Owners object before the mapping. With `DeleteProject`, project-scoped recovery journals are
+   removed only after the remote project is verified absent; the finalizer retries local cleanup
+   instead of issuing a second remote delete.
+
+A missing catalog alias, repository, provider file, provider permission, or failed Sentry fetch is
+reported on `CodeMappingsReady` and the top-level `Ready` condition without trapping the CR. Fix
+the connection catalog, provider access, or repository file on the same resources. Setting
+`importCodeowners: false` is the explicit way to keep the mapping while disabling import.
+
 ## Explicitly remove owned children
 
 An omitted child map is unmanaged. An explicit empty map removes only children protected as owned

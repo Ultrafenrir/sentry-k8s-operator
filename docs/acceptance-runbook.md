@@ -84,6 +84,16 @@ restore it, and repeat the API/UI check after an operator restart. The feature-c
 profile enables issue-form prefetch so opening the form does not call GitHub merely to construct its
 schema.
 
+For CODEOWNERS, use a disposable GitHub or GitHub Enterprise installation whose selected repository
+contains a known `CODEOWNERS` file. A local contract fixture is acceptable only when it is
+registered as an actual Sentry source-code integration and implements the provider Contents API;
+an operator adapter test double is not live acceptance. Require one mapping and one Project Code
+Owners object, then change the provider file, disable import, and re-enable it. The sequence must
+produce update, delete, and create operations without duplicates. Finally delete a
+`DeleteProject` fixture through its finalizer and require the remote project to return not found,
+the mapping count to reach zero, and the protected operation-journal count to return to its exact
+pre-test baseline.
+
 Run `make verify-upgrade` against the same Sentry 26 stand. It must preserve exactly one remote
 project and one protected binding while the previous controller is stopped, the alpha
 `SentryProject` object is migrated to the flat schema, and the CRD/chart is upgraded. It must then
