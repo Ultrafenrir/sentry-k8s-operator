@@ -74,6 +74,11 @@ three metric names in the Sentry catalog, then create a bounded `application-met
 the CRD and inspect its selected metric, aggregate or equation, thresholds, owner, and connected
 workflow in the detector UI. A dynamic alert on a stand without Seer must report
 `DynamicDetectionUnavailable` while detector and workflow counts remain unchanged.
+Returning a synthetic success from only `/api/0/seer/models/` is not a positive test: Sentry can
+still create an invalid partial detector and fail when the real anomaly backend is absent. Positive
+dynamic acceptance requires a working Seer deployment, a non-null anomaly condition group in the
+saved detector, Ready status, update/disable/re-enable, and normal cleanup with no orphan detector
+or workflow.
 
 For a GitHub issue action, bootstrap a non-delivery source-code fixture and map it through
 `SentryConnection.spec.integrations.sourceCode`. Verify the workflow UI shows the GitHub action,

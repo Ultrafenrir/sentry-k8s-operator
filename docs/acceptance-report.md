@@ -155,7 +155,13 @@ The following are deliberately not represented as fully controlled end-to-end ou
 
 - Uptime is unsupported by the `24.7.1` profile and is rejected before mutation.
 - Dynamic detection requires a working Seer deployment. The local 26.10.1 stand proved the exact
-  `DynamicDetectionUnavailable` failure and zero remote mutation, not a successful Seer alert.
+  `DynamicDetectionUnavailable` failure and zero remote mutation, not a successful Seer alert. A
+  second acceptance run returned a contract-compatible response from only the public Seer model
+  capability endpoint while leaving the real Seer backend absent. Sentry then returned HTTP 500
+  after creating a partial detector with `detectionType: dynamic` but no condition group. The
+  operator rejected that invalid read-back, never reported Ready, and normal CR deletion removed
+  the partial detector, workflow, project, and project journals without a manual finalizer or
+  Secret edit. A capability stub is therefore not counted as successful Seer evidence.
 - Slack and PagerDuty delivery, application event/check-in ingestion, user/team creation, and
   third-party integration installation are Sentry or provider responsibilities. The operator
   acceptance verifies the saved Sentry destination/action configuration.
