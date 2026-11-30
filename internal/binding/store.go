@@ -132,6 +132,20 @@ func (s *Store) DeleteOperation(ctx context.Context, key string) error {
 // except for the current keys supplied by the caller. It also cleans journals
 // left by older operator versions after a successful upgrade.
 func (s *Store) PruneVerifiedOperations(ctx context.Context, keyPrefix string, keep []string) error {
+	return s.pruneOperations(ctx, keyPrefix, keep, map[sentryapi.OperationPhase]bool{sentryapi.OperationVerified: true})
+}
+
+// PruneSettledOperations removes verified and definitively failed records below one bounded key
+// prefix. Callers may use it only after exact remote read-back is current and the corresponding
+// protected binding has been persisted. Planned and submitted intents are always retained.
+func (s *Store) PruneSettledOperations(ctx context.Context, keyPrefix string, keep []string) error {
+	return s.pruneOperations(ctx, keyPrefix, keep, map[sentryapi.OperationPhase]bool{
+		sentryapi.OperationVerified: true,
+		sentryapi.OperationFailed:   true,
+	})
+}
+
+func (s *Store) pruneOperations(ctx context.Context, keyPrefix string, keep []string, removable map[sentryapi.OperationPhase]bool) error {
 	if keyPrefix == "" || len(keyPrefix) > 1024 || strings.ContainsAny(keyPrefix, "\r\n\x00") {
 		return ErrInvalidRecord
 	}
@@ -152,7 +166,7 @@ func (s *Store) PruneVerifiedOperations(ctx context.Context, keyPrefix string, k
 		if err := decodeSecret(secret, recordOperation, &operation); err != nil || validateOperation(operation) != nil {
 			return ErrInvalidRecord
 		}
-		if !strings.HasPrefix(operation.Key, keyPrefix) || retained[operation.Key] || operation.Phase != sentryapi.OperationVerified {
+		if !strings.HasPrefix(operation.Key, keyPrefix) || retained[operation.Key] || !removable[operation.Phase] {
 			continue
 		}
 		resourceVersion := secret.ResourceVersion

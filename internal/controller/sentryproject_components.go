@@ -1076,7 +1076,7 @@ func (r *SentryProjectReconciler) reconcileAlerts(ctx context.Context, resource 
 	}
 	if resource.Spec.Alerts == nil && len(record.Binding.Alerts) == 0 && len(destinationCleanup) == 0 {
 		result := alertsruntime.Result{}
-		if err := alertsruntime.PruneVerifiedJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
+		if err := alertsruntime.PruneSettledJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
 			result.Statuses = map[string]alertsruntime.Status{"": {State: alertsruntime.StateError, Reason: "AlertJournalCleanupFailed", Err: err}}
 		}
 		return result
@@ -1150,7 +1150,7 @@ func (r *SentryProjectReconciler) reconcileAlerts(ctx context.Context, resource 
 		}
 	}
 	if result.Err() == nil {
-		if err := alertsruntime.PruneVerifiedJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
+		if err := alertsruntime.PruneSettledJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
 			if result.Statuses == nil {
 				result.Statuses = make(map[string]alertsruntime.Status)
 			}

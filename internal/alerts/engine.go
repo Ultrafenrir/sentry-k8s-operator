@@ -254,20 +254,27 @@ type ProjectScope struct {
 	ProjectSlug  string
 }
 
-// PruneVerifiedJournals removes completed alert mutation intents after the corresponding
-// protected project binding has been persisted. Planned, submitted, and failed intents are
-// retained by the journal implementation so interrupted or definitively rejected operations
-// remain recoverable and inspectable.
-func PruneVerifiedJournals(ctx context.Context, journal sentryapi.OperationJournal, organization, projectSlug string) error {
-	pruner, ok := journal.(sentryapi.OperationJournalPruner)
-	if !ok {
-		return nil
-	}
+// PruneSettledJournals removes completed alert mutation intents after exact current remote state
+// has been verified and the corresponding protected project binding has been persisted. A failed
+// journal is settled at that point because a later successful read-back proves that its old intent
+// is no longer uncertain. Planned and submitted intents are always retained.
+func PruneSettledJournals(ctx context.Context, journal sentryapi.OperationJournal, organization, projectSlug string) error {
 	if organization == "" || projectSlug == "" || strings.ContainsAny(organization+projectSlug, ":\r\n\x00") {
 		return ErrInvalidInput
 	}
 	for _, kind := range []string{"ensure", "update", "toggle", "delete"} {
-		if err := pruner.PruneVerifiedOperations(ctx, operationPrefix(kind, organization, projectSlug), nil); err != nil {
+		prefix := operationPrefix(kind, organization, projectSlug)
+		if pruner, ok := journal.(sentryapi.OperationJournalSettledPruner); ok {
+			if err := pruner.PruneSettledOperations(ctx, prefix, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		pruner, ok := journal.(sentryapi.OperationJournalPruner)
+		if !ok {
+			continue
+		}
+		if err := pruner.PruneVerifiedOperations(ctx, prefix, nil); err != nil {
 			return err
 		}
 	}
@@ -459,6 +466,37 @@ func (e *Engine) updateOne(ctx context.Context, input Input, capability Capabili
 			return e.ensureOne(ctx, input, capability, key, desired, hash)
 		}
 		return binding.AlertBinding{}, identityErr
+	}
+	// An interrupted Ensure can leave a Submitted journal even after a later reconciliation
+	// observes the exact desired alert through its durable binding. Close that intent by fresh
+	// read-back before considering updates. Do not re-apply Ensure: the protected identity,
+	// ownership marker, desired hash, and enabled state already prove its outcome.
+	ensureKey := operationKey("ensure", input, key)
+	ensureOperation, ensureFound, err := e.Journal.Load(ctx, ensureKey)
+	if err != nil {
+		return binding.AlertBinding{}, err
+	}
+	if ensureFound && ensureOperation.Phase == sentryapi.OperationSubmitted && verifyObserved(observed, capability.Name, input.Marker, hash, desired.Enabled) == nil {
+		err = runMutation(ctx, e.Journal, mutation{
+			Key: ensureKey, Kind: "EnsureAlert", LocalResource: input.ProjectSlug + "/" + key,
+			Hash: hash, Audit: e.Audit, Action: audit.ActionEnsure, Authorize: input.Authorize,
+			AllowSupersede: capability.Name == ModernMetricIssueAdapter,
+			Apply:          func(context.Context) error { return nil },
+			Verify: func(ctx context.Context) (bool, error) {
+				fresh, found, verifyErr := e.Adapter.Observe(ctx, current.Adapter, input.Organization, input.ProjectSlug, current.ExternalIdentity)
+				if verifyErr != nil || !found {
+					return false, verifyErr
+				}
+				if verifyErr = verifyIdentity(fresh, current, input.Marker); verifyErr != nil {
+					return false, verifyErr
+				}
+				observed = fresh
+				return verifyObserved(fresh, capability.Name, input.Marker, hash, desired.Enabled) == nil, nil
+			},
+		})
+		if err != nil {
+			return binding.AlertBinding{}, err
+		}
 	}
 	updateKey := operationKey("update", input, key)
 	updatePending, err := pendingMutation(ctx, e.Journal, updateKey, hash)

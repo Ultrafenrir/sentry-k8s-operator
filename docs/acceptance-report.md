@@ -84,7 +84,7 @@ After the final controller build, the retained 26.10.1 acceptance objects report
 | Valid Uptime Monitor | `Ready=True/MonitorReady` |
 | Deliberate missing Cron project | `Ready=False/ProjectNotFound` |
 | Deliberate missing Uptime Secret | `Ready=False/InputUnavailable` |
-| Active operation journals | `8`, unchanged across an alert update/restore and controller restart |
+| Active operation journals | `6`, stable across the final controller restart |
 | Last 30 minutes of controller logs | `0` “safely blocked”, `0` `CreationOutcomeUnknown`, `0` stack traces, `0` error-level entries |
 
 Three successive controller restarts preserved the accepted remote counts: 23 managed workflows,
@@ -124,13 +124,21 @@ Kubernetes Secrets are limited to durable records that must survive restart:
 - one monitor binding per live protected monitor; and
 - a bounded set of active or uncertain operation journals.
 
-Verified alert journals are pruned after durable binding persistence. Uncertain journals survive
-restart so the operator can verify before retrying. The final accepted count was eight; it stayed
-eight through a live alert update/restore and restart. A provider-backed CODEOWNERS lifecycle
-temporarily added two project journals and normal `DeleteProject` cleanup returned the count from
-ten to exactly eight. It also removed four journals left by pre-fix acceptance projects after those
-same slugs completed a fresh verified lifecycle; no Secret or finalizer was removed manually.
-Secret values were not used as acceptance output and must never be copied into an evidence report.
+Verified alert journals are pruned after durable binding persistence. Planned and submitted
+journals survive restart until exact read-back proves their outcome. Definitively failed alert
+journals remain inspectable while the resource is failed, then are pruned only after a later
+successful reconciliation verifies all current remote alert state and durably persists its
+binding.
+
+A provider-backed CODEOWNERS lifecycle temporarily added two project journals and normal
+`DeleteProject` cleanup returned the count from ten to eight under the previous alert cleanup
+behavior. A later temporary connection-route outage exercised 29 submitted alert ensure intents
+and two old failed intents. After connectivity returned, the controller verified every existing
+remote identity and desired hash, recorded 29 `ResultRecovered` outcomes without repeating the
+remote ensures, pruned all 31 settled records, and reached a final count of six. All nine retained
+projects were Ready, and a controller restart kept the count at six. No Secret or finalizer was
+removed manually. Secret values were not used as acceptance output and must never be copied into
+an evidence report.
 
 ## Automated verification
 

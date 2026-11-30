@@ -772,9 +772,11 @@ The operator namespace contains bounded protected Secrets for project bindings, 
 monitor bindings, and active mutation journals. These records contain remote identities and
 ownership evidence, are not public API, and must be included in the cluster's protected backup.
 Do not edit or decode them during normal operation. Successful steady state prunes verified alert
-and obsolete revision journals after the protected binding is durable. Planned, submitted, or
-definitively failed intents are retained until exact read-after-write evidence makes retry or
-cleanup safe; they are never removed merely to reduce a Secret count.
+and obsolete revision journals after the protected binding is durable. Planned or submitted
+intents are retained until exact read-after-write evidence proves their outcome. Definitively
+failed alert intents remain while the resource reports failure; after a later successful
+reconciliation verifies all current remote alert state and persists its binding, those settled
+records are pruned. Records are never removed merely to reduce a Secret count.
 
 After `DeleteProject` has verified that the remote project is absent, the finalizer removes every
 project-scoped operation journal before releasing the CR. If that local cleanup fails, the

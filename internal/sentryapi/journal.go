@@ -57,6 +57,13 @@ type OperationJournalPruner interface {
 	PruneVerifiedOperations(ctx context.Context, keyPrefix string, keep []string) error
 }
 
+// OperationJournalSettledPruner removes verified and definitively failed journals after the
+// caller has independently verified the current remote state and durably persisted its binding.
+// Planned and submitted mutations are never settled because their remote outcome is uncertain.
+type OperationJournalSettledPruner interface {
+	PruneSettledOperations(ctx context.Context, keyPrefix string, keep []string) error
+}
+
 // OperationJournalLister is an optional protected-state maintenance extension. Callers must
 // aggregate or compare these records in memory and must never expose keys, hashes, or revisions
 // through public status, metrics, events, or logs.

@@ -463,6 +463,39 @@ func TestSubmittedVerifiedResultRecordsRecoveryWithoutReapply(t *testing.T) {
 	}
 }
 
+func TestExistingBoundAlertClosesSubmittedEnsureWithoutReapply(t *testing.T) {
+	adapter := newFakeAdapter()
+	journal := newFakeJournal()
+	auditSink := &fakeAudit{}
+	engine := &Engine{Adapter: adapter, Journal: journal, Audit: auditSink}
+	desired := Desired{Trigger: TriggerFirstSeen, Enabled: true, Notify: []string{"chat"}}
+	current := boundAlert("rule", "legacy-a", desired, testMarker)
+	adapter.objects[current.ExternalIdentity] = observedFromBinding(current)
+	input := baseInput(adapter, func(context.Context) error { return nil })
+	input.Desired = map[string]Desired{"rule": desired}
+	input.Current = map[string]binding.AlertBinding{"rule": current}
+	input.PinnedAdapter = "legacy-a"
+	key := operationKey("ensure", input, "rule")
+	journal.operations[key] = sentryapi.Operation{
+		Key: key, Kind: "EnsureAlert", LocalResource: "checkout/rule",
+		IdempotencyHash: desiredHash(normalize(desired)), Phase: sentryapi.OperationSubmitted, Revision: 2,
+	}
+
+	result := engine.Reconcile(context.Background(), input)
+	if err := result.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(adapter.operations) != 0 {
+		t.Fatalf("verified submitted ensure was re-applied: %v", adapter.operations)
+	}
+	if operation := journal.operations[key]; operation.Phase != sentryapi.OperationVerified || operation.Revision != 3 {
+		t.Fatalf("submitted ensure was not closed: %#v", operation)
+	}
+	if got := auditSink.outcomes(); !reflect.DeepEqual(got, []string{"recovered/ResultRecovered"}) {
+		t.Fatalf("unexpected audit sequence: %v", got)
+	}
+}
+
 func TestAuditFailureBeforeApplyBlocksExternalMutation(t *testing.T) {
 	adapter := newFakeAdapter()
 	journal := newFakeJournal()
@@ -763,6 +796,19 @@ func (f *fakeJournal) PruneVerifiedOperations(_ context.Context, prefix string, 
 	return nil
 }
 
+func (f *fakeJournal) PruneSettledOperations(_ context.Context, prefix string, keep []string) error {
+	retained := make(map[string]bool, len(keep))
+	for _, key := range keep {
+		retained[key] = true
+	}
+	for key, operation := range f.operations {
+		if strings.HasPrefix(key, prefix) && !retained[key] && (operation.Phase == sentryapi.OperationVerified || operation.Phase == sentryapi.OperationFailed) {
+			delete(f.operations, key)
+		}
+	}
+	return nil
+}
+
 func (f *fakeJournal) ListOperations(context.Context) ([]sentryapi.Operation, error) {
 	result := make([]sentryapi.Operation, 0, len(f.operations))
 	for _, operation := range f.operations {
@@ -783,7 +829,7 @@ func (f *fakeJournal) DeleteOperation(_ context.Context, key string) error {
 	return nil
 }
 
-func TestPruneVerifiedJournalsRemovesOnlyCompletedProjectAlertOperations(t *testing.T) {
+func TestPruneSettledJournalsRemovesVerifiedAndFailedProjectAlertOperations(t *testing.T) {
 	t.Parallel()
 	journal := newFakeJournal()
 	input := Input{Organization: "company", ProjectSlug: "checkout"}
@@ -793,10 +839,12 @@ func TestPruneVerifiedJournalsRemovesOnlyCompletedProjectAlertOperations(t *test
 	}
 	pendingKey := operationKey("ensure", input, "pending")
 	journal.operations[pendingKey] = sentryapi.Operation{Key: pendingKey, Phase: sentryapi.OperationSubmitted}
+	failedKey := operationKey("update", input, "recovered")
+	journal.operations[failedKey] = sentryapi.Operation{Key: failedKey, Phase: sentryapi.OperationFailed}
 	otherKey := operationKey("ensure", Input{Organization: "company", ProjectSlug: "other"}, "rule")
 	journal.operations[otherKey] = sentryapi.Operation{Key: otherKey, Phase: sentryapi.OperationVerified}
 
-	if err := PruneVerifiedJournals(context.Background(), journal, input.Organization, input.ProjectSlug); err != nil {
+	if err := PruneSettledJournals(context.Background(), journal, input.Organization, input.ProjectSlug); err != nil {
 		t.Fatal(err)
 	}
 	if len(journal.operations) != 2 || journal.operations[pendingKey].Phase != sentryapi.OperationSubmitted || journal.operations[otherKey].Phase != sentryapi.OperationVerified {

@@ -440,6 +440,46 @@ func TestPruneVerifiedOperationsKeepsCurrentAndUncertainJournals(t *testing.T) {
 	}
 }
 
+func TestPruneSettledOperationsRemovesFailedAfterSuccessfulRecovery(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ctx := context.Background()
+	prefix := "alerts:ensure:company:checkout:"
+	write := func(key string, final sentryapi.OperationPhase) {
+		t.Helper()
+		operation := sentryapi.Operation{Key: key, Kind: "EnsureAlert", LocalResource: "checkout/rule", IdempotencyHash: "abcd", Phase: sentryapi.OperationPlanned, Revision: 1}
+		if err := store.CompareAndSwap(ctx, 0, operation); err != nil {
+			t.Fatal(err)
+		}
+		operation.Phase, operation.Revision = sentryapi.OperationSubmitted, 2
+		if err := store.CompareAndSwap(ctx, 1, operation); err != nil {
+			t.Fatal(err)
+		}
+		if final == sentryapi.OperationSubmitted {
+			return
+		}
+		operation.Phase, operation.Revision = final, 3
+		if err := store.CompareAndSwap(ctx, 2, operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(prefix+"verified", sentryapi.OperationVerified)
+	write(prefix+"failed", sentryapi.OperationFailed)
+	write(prefix+"submitted", sentryapi.OperationSubmitted)
+
+	if err := store.PruneSettledOperations(ctx, prefix, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{prefix + "verified", prefix + "failed"} {
+		if _, found, err := store.Load(ctx, key); err != nil || found {
+			t.Fatalf("settled journal %s found=%t err=%v", key, found, err)
+		}
+	}
+	if _, found, err := store.Load(ctx, prefix+"submitted"); err != nil || !found {
+		t.Fatalf("uncertain journal found=%t err=%v", found, err)
+	}
+}
+
 func TestListOperationsReturnsValidatedProtectedJournals(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
