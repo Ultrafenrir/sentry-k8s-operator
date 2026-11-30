@@ -1,0 +1,54 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryAlertPolicy
+metadata:
+  name: backend-alerts-24
+spec:
+  sentry: company-sentry-24
+  notificationTargets:
+    slack:
+      company-slack:
+        - production-alerts
+    pagerDuty:
+      company-pagerduty:
+        - Payments On-call
+  alerts:
+    new-errors:
+      enabled: true
+      description: New production errors
+      ownerTeam: payments
+      throttleMinutes: 5
+      issue:
+        triggerMatch: any
+        triggers:
+          - type: first-seen
+          - type: regression
+        filterMatch: all
+        filters:
+          - type: level
+            operator: gte
+            value: error
+      actions:
+        - status: triggered
+          email:
+            target: team
+            team: payments
+        - status: triggered
+          destination: slack/production-alerts
+    error-volume:
+      enabled: true
+      description: Legacy-compatible error volume
+      ownerTeam: payments
+      throttleMinutes: 10
+      metric:
+        preset: error-count
+        intervalMinutes: 5
+        detection:
+          static:
+            direction: above
+            high: 100
+            medium: 50
+            resolve: 10
+      actions:
+        - status: high
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: critical

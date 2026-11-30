@@ -1,0 +1,108 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryProject
+metadata:
+  name: checkout-modern
+  namespace: payments-26
+spec:
+  sentry: company-sentry-26
+  alertPolicies:
+    - backend-alerts-26
+  team: payments
+  platform: python
+  displayName: Checkout modern
+  lifecycle:
+    onDelete: Retain
+  grantAccess:
+    teams:
+      - backend
+  settings:
+    behavior:
+      autoResolveHours: 24
+      defaultEnvironment: production
+      scrapeJavaScript: true
+      releaseAutoCreation: true
+      allowedDomains:
+        - https://checkout.example.com
+    notifications:
+      subjectPrefix: "[Checkout modern]"
+      subjectTemplate: "$project: $title"
+      minimumDigestMinutes: 5
+      maximumDigestMinutes: 30
+    security:
+      tokenSecretRef:
+        name: sentry-project-inputs
+        key: security-token
+      tokenHeader: X-Sentry-Security
+      verifySSL: true
+    filters:
+      browserExtensions: true
+      filteredTransactions: true
+      hydrationErrors: true
+      chunkLoadErrors: true
+      logMessages:
+        - "*health-check-noise*"
+      applicationMetrics:
+        - internal.*
+    pii:
+      scrubData: true
+      advancedRules:
+        - dataset: logs
+          type: email
+          redaction: mask
+          applications:
+            - root: log-body
+  clientKeys:
+    browser:
+      active: true
+      rotationRevision: 1
+      publishDSN: true
+      loader:
+        tracing: true
+        replay: true
+        logsAndMetrics: true
+        userFeedback: true
+  symbolSources:
+    private-symbols:
+      layout:
+        type: native
+        casing: default
+      http:
+        url: https://symbols.example.com/
+        username: symbols-reader
+        passwordSecretRef:
+          name: sentry-project-inputs
+          key: symbols-password
+  issueOwnership:
+    fallthrough: AllMembers
+    autoAssignment: IssueOwner
+    codeownersAutoSync: false
+    rules:
+      - matcher:
+          type: path
+          pattern: src/checkout/*
+        teams:
+          - payments
+  codeMappings:
+    checkout-source:
+      integration: company-github
+      repository: checkout
+      stackRoot: /app
+      sourceRoot: src
+      defaultBranch: main
+      importCodeowners: false
+  alerts:
+    log-change:
+      enabled: true
+      ownerTeam: payments
+      metric:
+        preset: logs
+        intervalMinutes: 5
+        detection:
+          change:
+            direction: above
+            highPercent: 50
+            compareMinutes: 60
+      actions:
+        - status: high
+          email:
+            target: suggested-assignees

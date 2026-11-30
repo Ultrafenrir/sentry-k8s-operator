@@ -1,0 +1,32 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryConnection
+metadata:
+  name: company-sentry-24
+spec:
+  url: https://sentry-24.example.com
+  organization: company
+  credentials:
+    tokenSecretRef:
+      name: sentry-api-token
+      key: token
+  compatibility:
+    alerts: 24.7.1
+  projectManagement:
+    unmanagedProjects: Reject
+  integrations:
+    slack:
+      workspaces:
+        - name: company-slack
+          sentryName: Company Slack
+    pagerDuty:
+      accounts:
+        - name: company-pagerduty
+          sentryName: Company PagerDuty
+    sourceCode:
+      installations:
+        - name: company-github
+          provider: github
+          sentryName: Company GitHub
+          repositories:
+            - name: checkout
+              sentryName: company/checkout

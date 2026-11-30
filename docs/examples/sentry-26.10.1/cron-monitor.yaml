@@ -1,0 +1,18 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryCronMonitor
+metadata:
+  name: checkout-settlement-modern
+  namespace: payments-26
+spec:
+  projectRef: checkout-modern
+  displayName: Checkout settlement modern
+  crontab:
+    expression: "0 */2 * * *"
+    timezone: Europe/Nicosia
+  checkInMarginMinutes: 10
+  maxRuntimeMinutes: 30
+  failureThreshold: 2
+  recoveryThreshold: 1
+  ownerTeam: payments
+  enabled: true
+  onDelete: Retain

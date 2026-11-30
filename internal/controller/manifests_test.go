@@ -113,13 +113,56 @@ func TestVersionedDocumentationExamplesMatchPublicValidation(t *testing.T) {
 		kinds   map[string]int
 	}{
 		{
+			path: "../../docs/examples/sentry-24.7.1/connection.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
+			kinds: map[string]int{"SentryConnection": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-24.7.1/alert-policy.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
+			kinds: map[string]int{"SentryAlertPolicy": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-24.7.1/project.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
+			kinds: map[string]int{"SentryProject": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-24.7.1/cron-monitor.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
+			kinds: map[string]int{"SentryCronMonitor": 1},
+		},
+		{
 			path: "../../docs/examples/manifests/sentry-24.7.1.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
 			kinds: map[string]int{"SentryAlertPolicy": 1, "SentryProject": 1, "SentryCronMonitor": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-26.10.1/connection.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryConnection": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-26.10.1/alert-policy.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryAlertPolicy": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-26.10.1/project.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryProject": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-26.10.1/cron-monitor.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryCronMonitor": 1},
+		},
+		{
+			path: "../../docs/examples/sentry-26.10.1/uptime-monitor.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryUptimeMonitor": 1},
 		},
 		{
 			path: "../../docs/examples/manifests/sentry-26.10.1.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
 			kinds: map[string]int{"SentryAlertPolicy": 1, "SentryProject": 1, "SentryCronMonitor": 1, "SentryUptimeMonitor": 1},
 		},
+	}
+	standalonePaths, err := filepath.Glob("../../docs/examples/sentry-*/*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(standalonePaths) != len(tests)-2 {
+		t.Fatalf("found %d standalone example manifests, but %d are covered by validation cases", len(standalonePaths), len(tests)-2)
 	}
 	for _, test := range tests {
 		test := test
@@ -128,6 +171,17 @@ func TestVersionedDocumentationExamplesMatchPublicValidation(t *testing.T) {
 			for _, object := range readManifestObjects(t, test.path) {
 				found[object.GetKind()]++
 				switch object.GetKind() {
+				case "SentryConnection":
+					resource := &sentryv1alpha1.SentryConnection{}
+					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {
+						t.Fatal(err)
+					}
+					if err := validation.Connection(resource.Spec); err != nil {
+						t.Fatalf("%s/%s: %v", object.GetKind(), object.GetName(), err)
+					}
+					if resource.Spec.Compatibility == nil || resource.Spec.Compatibility.Alerts != test.profile {
+						t.Fatalf("%s/%s profile = %#v, want %s", object.GetKind(), object.GetName(), resource.Spec.Compatibility, test.profile)
+					}
 				case "SentryAlertPolicy":
 					resource := &sentryv1alpha1.SentryAlertPolicy{}
 					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {

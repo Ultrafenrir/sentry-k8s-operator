@@ -1,0 +1,40 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryUptimeMonitor
+metadata:
+  name: checkout-health-modern
+  namespace: payments-26
+spec:
+  projectRef: checkout-modern
+  displayName: Checkout health modern
+  url: https://checkout.example.com/health
+  method: POST
+  intervalSeconds: 300
+  timeoutMilliseconds: 5000
+  failureThreshold: 3
+  recoveryThreshold: 1
+  environment: production
+  ownerTeam: payments
+  traceSampling: true
+  responseCaptureEnabled: true
+  headers:
+    - name: X-Uptime-Probe
+      valueFrom:
+        name: sentry-uptime-inputs
+        key: probe-header
+  bodyFrom:
+    name: sentry-uptime-inputs
+    key: request-body
+  assertions:
+    - type: statusCode
+      comparison: equals
+      value: "200"
+    - type: responseHeader
+      key: Content-Type
+      comparison: notEquals
+      value: text/plain
+    - type: jsonPath
+      key: $.ready
+      comparison: equals
+      value: "true"
+  enabled: true
+  onDelete: Retain

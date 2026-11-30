@@ -1,0 +1,18 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryCronMonitor
+metadata:
+  name: checkout-settlement-legacy
+  namespace: payments-24
+spec:
+  projectRef: checkout-legacy
+  displayName: Checkout settlement legacy
+  interval:
+    value: 15
+    unit: minute
+  checkInMarginMinutes: 5
+  maxRuntimeMinutes: 20
+  failureThreshold: 2
+  recoveryThreshold: 1
+  ownerTeam: payments
+  enabled: true
+  onDelete: Retain

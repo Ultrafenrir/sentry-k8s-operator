@@ -1,0 +1,70 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryAlertPolicy
+metadata:
+  name: backend-alerts-26
+spec:
+  sentry: company-sentry-26
+  notificationTargets:
+    slack:
+      company-slack:
+        - production-alerts
+    pagerDuty:
+      company-pagerduty:
+        - Payments On-call
+  alerts:
+    issue-workflow:
+      enabled: true
+      description: Modern regression and resolution workflow
+      ownerTeam: payments
+      throttleMinutes: 10
+      issue:
+        triggerMatch: any
+        triggers:
+          - type: regression
+          - type: resolved
+        filterMatch: all
+        filters:
+          - type: priority
+            operator: gte
+            value: medium
+      actions:
+        - status: triggered
+          email:
+            target: team
+            team: payments
+        - status: triggered
+          destination: slack/production-alerts
+        - status: triggered
+          githubIssue:
+            integration: company-github
+            repository: checkout
+            labels:
+              - sentry
+              - production
+            assignee: backend-oncall
+        - status: resolved
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: info
+    application-latency:
+      enabled: true
+      description: Application latency expression
+      ownerTeam: payments
+      throttleMinutes: 10
+      metric:
+        preset: application-metric
+        applicationMetric:
+          left:
+            name: company.checkout.latency
+            type: distribution
+            unit: millisecond
+            aggregation: p95
+        intervalMinutes: 5
+        detection:
+          static:
+            direction: above
+            high: 1000
+            resolve: 200
+      actions:
+        - status: high
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: critical

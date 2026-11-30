@@ -1,0 +1,96 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryProject
+metadata:
+  name: checkout-legacy
+  namespace: payments-24
+spec:
+  sentry: company-sentry-24
+  alertPolicies:
+    - backend-alerts-24
+  team: payments
+  platform: python
+  displayName: Checkout legacy
+  lifecycle:
+    onDelete: Retain
+  grantAccess:
+    teams:
+      - backend
+  settings:
+    behavior:
+      autoResolveHours: 24
+      defaultEnvironment: production
+      scrapeJavaScript: true
+      allowedDomains:
+        - https://checkout.example.com
+    notifications:
+      subjectPrefix: "[Checkout legacy]"
+      subjectTemplate: "$project: $title"
+    security:
+      tokenSecretRef:
+        name: sentry-project-inputs
+        key: security-token
+      tokenHeader: X-Sentry-Security
+      verifySSL: true
+    filters:
+      browserExtensions: true
+      localhost: false
+      webCrawlers: true
+    pii:
+      scrubData: true
+      scrubDefaults: true
+      scrubIPAddresses: true
+      sensitiveFields:
+        - customer_token
+      safeFields:
+        - request_id
+    grouping:
+      enhancements:
+        - matcher: module
+          pattern: third_party.*
+          action: MarkOutOfApp
+      fingerprints:
+        - matcher: error.type
+          pattern: PaymentError
+          values:
+            - payment-error
+          includeDefault: true
+    symbolication:
+      builtinSources:
+        - microsoft
+        - mozilla
+  clientKeys:
+    browser:
+      active: true
+      rotationRevision: 1
+      publishDSN: true
+      rateLimit:
+        count: 100
+        windowSeconds: 60
+      loader:
+        tracing: true
+        replay: true
+  symbolSources:
+    public-symbols:
+      layout:
+        type: native
+        casing: default
+      http:
+        url: https://symbols.example.com/
+  issueOwnership:
+    fallthrough: AllMembers
+    autoAssignment: IssueOwner
+    codeownersAutoSync: false
+    rules:
+      - matcher:
+          type: path
+          pattern: src/checkout/*
+        teams:
+          - payments
+  codeMappings:
+    checkout-source:
+      integration: company-github
+      repository: checkout
+      stackRoot: /app
+      sourceRoot: src
+      defaultBranch: main
+      importCodeowners: false

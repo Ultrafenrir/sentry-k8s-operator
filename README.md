@@ -19,6 +19,7 @@ tests against the named Sentry and Kubernetes versions.
 | Install the chart and create the first project | [Quickstart](docs/quickstart.md) |
 | Choose the correct Sentry version profile | [Compatibility matrix](docs/configuration.md#compatibility-summary) |
 | Copy a complete versioned manifest | [Examples for Sentry 24.7.1 and 26.10.1](docs/examples/README.md) |
+| See the complete supported feature inventory | [Capability catalog](docs/capabilities.md) |
 | Look up every supported field | [Complete CRD configuration reference](docs/configuration.md) |
 | Understand status, reasons, finalizers, and protected state | [Status and troubleshooting](docs/configuration.md#status-and-troubleshooting) |
 | Upgrade from an earlier alpha chart | [Upgrade and rollback policy](docs/upgrades.md) |
@@ -61,15 +62,24 @@ delegated through Kubernetes RBAC.
 
 ### Capability map
 
+This is the public surface at a glance. The [capability catalog](docs/capabilities.md) expands every
+row into individual fields, alternatives, version support, ownership semantics, and a direct
+example link.
+
 | Resource or component | Managed surface |
 | --- | --- |
-| `SentryConnection` | API token and private CA inputs, TLS policy, organization probe, 24.7.1/26.10.1 compatibility selection, integration/repository catalogs, unmanaged-project policy, and optional Active/Standby regional fencing. |
-| Project lifecycle | Create or bind the stable project slug, guarded `Adopt`, `Standby`, pause, remote drift/disappearance recovery, `Retain` with same-resource reclaim, and ownership-verified `DeleteProject`. |
-| Project settings | Behavior and auto-resolve, allowed domains, inbound filters, PII, grouping/fingerprints, symbolication, notification subject/digests, source fetching, security token/header, and webhook TLS verification. |
-| Project children | Additional team access, issue ownership rules, Client Keys and public DSN output, HTTP/S3/GCS symbol sources, source-code mappings and CODEOWNERS, notification targets, and project-local alerts. |
-| `SentryAlertPolicy` | Reusable typed issue and metric alerts, team/suggested-assignee email, PagerDuty, GitHub issue actions, static/change/dynamic detection, and bounded Application Metrics expressions. |
-| `SentryCronMonitor` | Interval or five-field crontab schedules, timezone, check-in margin, maximum runtime, failure/recovery thresholds, owner team, enable/disable, Delete, and Retain. |
-| `SentryUptimeMonitor` | HTTP request configuration, Secret-backed headers/body, intervals/timeouts, response capture, thresholds, owner team, status/header/JSON assertions, enable/disable, Delete, and Retain. |
+| `SentryConnection` | Secret-backed API token and private CA; HTTPS validation and explicit development transport exceptions; organization probe; `24.7.1`/`26.10.1` profile; Slack, PagerDuty, GitHub, and GitHub Enterprise catalogs; `Reject`/`Standby`/`Adopt`; optional Active/Standby regional fencing. |
+| Project identity and lifecycle | Stable slug, team and SDK platform; create, guarded bind/adopt, pause, drift repair, remote-disappearance recovery, `Retain` and same-resource reclaim, or ownership-verified `DeleteProject`. |
+| Project behavior | Auto-resolve, default environment, crash-report limit, JavaScript source fetching, allowed domains, and modern release auto-creation. |
+| Inbound filtering and privacy | Browser extensions, localhost, crawlers, filtered transactions, legacy browsers, hydration/chunk-load errors, IP/release/error/log/metric patterns; default/IP scrubbing, sensitive/safe fields, and bounded advanced PII rules. |
+| Grouping and symbolication | Stack-trace grouping enhancements, fingerprint rules, Microsoft/Mozilla built-in sources, and managed HTTP/S3/GCS custom symbol sources with Secret-backed credentials. |
+| Notifications and security | Email subject prefix/template, digest interval, project security token and header, and webhook TLS/SSL verification. |
+| Access and source ownership | Additional project teams, issue ownership and auto-assignment, GitHub/GitHub Enterprise code mappings, optional CODEOWNERS import and synchronization. |
+| Client Keys and DSN | Select an existing key or own multiple keys; active state, rotation revision, rate limits, loader options, one public DSN publisher, and shared `sentry-dsn` Secret maintenance. |
+| Alert destinations | Catalog-bound Slack channels and PagerDuty services at policy or project scope; missing or changed readable references fail with an actionable status. |
+| Typed alerts | Reusable policy alerts or project-local alerts; issue triggers/filters; error, transaction, logs, and bounded Application Metrics; static/change/dynamic detection; email, Slack, PagerDuty, and GitHub issue actions. |
+| `SentryCronMonitor` | Interval or five-field crontab schedule, timezone, check-in margin, maximum runtime, failure/recovery thresholds, owner team, enable/disable, `Delete`, and `Retain`. |
+| `SentryUptimeMonitor` | GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS request, Secret-backed headers/body, interval/timeout, trace sampling, response capture, environment, thresholds, owner team, status/header/JSON assertions, enable/disable, `Delete`, and `Retain`. |
 
 ### Version-specific surface
 
@@ -136,11 +146,11 @@ large manifest:
 
 | Public kind | Sentry 24.7.1 example | Sentry 26.10.1 example | Full reference |
 | --- | --- | --- | --- |
-| `SentryConnection` | [Helm values](docs/examples/values-24.7.1.yaml) | [Helm values](docs/examples/values-26.10.1.yaml) | [Connection](docs/configuration.md#sentryconnection) |
-| `SentryAlertPolicy` | [Legacy alerts](docs/examples/manifests/sentry-24.7.1.yaml) | [Modern workflows](docs/examples/manifests/sentry-26.10.1.yaml) | [Policies and typed alerts](docs/configuration.md#sentryalertpolicy) |
-| `SentryProject` | [Legacy-compatible project](docs/examples/manifests/sentry-24.7.1.yaml) | [Modern project](docs/examples/manifests/sentry-26.10.1.yaml) | [Projects and child resources](docs/configuration.md#sentryproject) |
-| `SentryCronMonitor` | [Interval schedule](docs/examples/manifests/sentry-24.7.1.yaml) | [Crontab schedule](docs/examples/manifests/sentry-26.10.1.yaml) | [Cron Monitor](docs/configuration.md#sentrycronmonitor) |
-| `SentryUptimeMonitor` | Unsupported and rejected before mutation | [Request and assertions](docs/examples/manifests/sentry-26.10.1.yaml) | [Uptime Monitor](docs/configuration.md#sentryuptimemonitor) |
+| `SentryConnection` | [Standalone CR](docs/examples/sentry-24.7.1/connection.yaml) / [Helm values](docs/examples/values-24.7.1.yaml) | [Standalone CR](docs/examples/sentry-26.10.1/connection.yaml) / [Helm values](docs/examples/values-26.10.1.yaml) | [Connection](docs/configuration.md#sentryconnection) |
+| `SentryAlertPolicy` | [Legacy alerts](docs/examples/sentry-24.7.1/alert-policy.yaml) | [Modern workflows](docs/examples/sentry-26.10.1/alert-policy.yaml) | [Policies and typed alerts](docs/configuration.md#sentryalertpolicy) |
+| `SentryProject` | [Legacy-compatible project](docs/examples/sentry-24.7.1/project.yaml) | [Modern project](docs/examples/sentry-26.10.1/project.yaml) | [Projects and child resources](docs/configuration.md#sentryproject) |
+| `SentryCronMonitor` | [Interval schedule](docs/examples/sentry-24.7.1/cron-monitor.yaml) | [Crontab schedule](docs/examples/sentry-26.10.1/cron-monitor.yaml) | [Cron Monitor](docs/configuration.md#sentrycronmonitor) |
+| `SentryUptimeMonitor` | Unsupported and rejected before mutation | [Request and assertions](docs/examples/sentry-26.10.1/uptime-monitor.yaml) | [Uptime Monitor](docs/configuration.md#sentryuptimemonitor) |
 
 The examples deliberately use every public kind. The 24.7.1 set avoids modern-only fields; the
 26.10.1 set demonstrates modern issue/metric alerts, all monitor assertion types, Secret-backed
@@ -302,6 +312,7 @@ active installation does when the requested slug already exists without recogniz
 
 - [Quickstart](docs/quickstart.md)
 - [Complete CRD configuration reference](docs/configuration.md)
+- [Complete capability and compatibility catalog](docs/capabilities.md)
 - [Versioned examples for every CRD](docs/examples/README.md)
 - [Physical acceptance runbook](docs/acceptance-runbook.md)
 - [Upgrade and rollback policy](docs/upgrades.md)
