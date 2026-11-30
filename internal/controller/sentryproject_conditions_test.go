@@ -22,7 +22,9 @@ import (
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	sentryconfigurationv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
 	alertsruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/alerts"
@@ -51,6 +53,18 @@ func TestAlertPolicyFailureMessageNamesSelectionAndRecovery(t *testing.T) {
 	message = alertPolicyFailureMessage(project, "AlertPolicySentryMismatch")
 	if !strings.Contains(message, `"first, second"`) || !strings.Contains(message, "spec.alertPolicies") || !strings.Contains(message, `"company"`) {
 		t.Fatalf("mismatch message = %q", message)
+	}
+}
+
+func TestMissingConnectionNamesReferenceAndRecovery(t *testing.T) {
+	reason, message := connectionResolutionFailure("company-sentry", apierrors.NewNotFound(schema.GroupResource{Group: "sentryconfiguration.io", Resource: "sentryconnections"}, "company-sentry"))
+	if reason != "SentryConnectionNotFound" {
+		t.Fatalf("reason = %q", reason)
+	}
+	for _, expected := range []string{`SentryConnection "company-sentry"`, "spec.sentry", "Create or restore", "protected remote identity"} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("message %q does not contain %q", message, expected)
+		}
 	}
 }
 

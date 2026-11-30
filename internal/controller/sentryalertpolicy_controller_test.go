@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +83,15 @@ func TestAlertPolicyPendingRolloutIsRequeued(t *testing.T) {
 	}
 	if result := alertPolicyRolloutResult(0); result.Requeue || result.RequeueAfter != 0 {
 		t.Fatalf("complete rollout unexpectedly requeued: %#v", result)
+	}
+}
+
+func TestAlertPolicyMissingConnectionStatusIsActionable(t *testing.T) {
+	message := alertPolicyMissingConnectionMessage("missing-connection")
+	for _, expected := range []string{`SentryConnection "missing-connection"`, "spec.sentry", "Create or restore"} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("message %q does not contain %q", message, expected)
+		}
 	}
 }
 

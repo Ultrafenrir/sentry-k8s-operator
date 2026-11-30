@@ -814,8 +814,15 @@ Common reasons:
   a generic connection failure.
 - `AlertPolicyNotFound`, `AlertPolicySentryMismatch`, or `PolicyLocalConflict`: the message names
   the policy/reference and whether to create, remove, or rename it.
+- `SentryConnectionNotFound`: the project names the missing cluster-scoped connection from
+  `spec.sentry`, preserves its protected remote identity, and resumes automatically after that
+  connection is restored.
 - `SpecInvalid` or `SpecIncompatible`: the message includes the exact rejected field path and the
   selected compatibility profile.
+- `UptimeAPIUnavailable`: the selected `26.10.1` profile reached a live server whose required
+  Uptime API returned HTTP 404. The message names the connection and API operation; verify the URL
+  and set `spec.compatibility.alerts` to the actual Sentry profile. Uptime remains unavailable on
+  `24.7.1`.
 - `AlertDestinationUnavailable`, `CodeMappingRepositoryUnavailable`, or a missing-team reason:
   status names the readable local reference; correct the connection catalog, team, or action.
 - `AuthorizationChanged`, `OwnershipConflict`, or `ExternalObjectReplaced`: protected ownership no
@@ -826,5 +833,8 @@ Common reasons:
   passed the stable absence window. The finalizer remains intentionally.
 - `RolloutIncomplete`: at least one consuming project has not applied the policy generation; inspect
   `status.rollout` and the named projects.
+- `RolloutBlocked`: the policy itself is not Ready, for example because its specification is
+  invalid or `spec.sentry` names a missing connection. Resolve the policy's `Ready=False` reason
+  before interpreting consumer rollout counts.
 
 Plain HTTP and skipped TLS verification are development exceptions, not production defaults.

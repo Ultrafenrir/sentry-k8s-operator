@@ -162,7 +162,8 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	connection, err := r.resolveConnection(ctx, resource)
 	if err != nil {
-		return r.reportFailure(ctx, resource, reasonForError(err), "The selected SentryConnection could not be resolved.")
+		reason, message := connectionResolutionFailure(resource.Spec.Sentry, err)
+		return r.reportFailure(ctx, resource, reason, message)
 	}
 	profile := sentryconfigurationv1alpha1.AlertCompatibilityProfile("")
 	if connection.Spec.Compatibility != nil {
@@ -183,7 +184,7 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if meta.IsStatusConditionTrue(connection.Status.Conditions, "Ready") {
 			return ctrl.Result{RequeueAfter: jitterDuration(time.Second)}, nil
 		}
-		return r.reportFailure(ctx, resource, "ConnectionNotReady", "The selected SentryConnection has not loaded its credentials yet.")
+		return r.reportFailure(ctx, resource, "ConnectionNotReady", fmt.Sprintf("SentryConnection %q referenced by spec.sentry is not Ready. Inspect its Ready condition for the credential, organization, TLS, or network diagnosis.", connection.Name))
 	}
 	effectiveResource, appliedPolicy, application, err := r.applyAlertPolicy(ctx, resource, connection)
 	if err != nil {
@@ -399,12 +400,13 @@ func (r *SentryProjectReconciler) reconcileDelete(ctx context.Context, resource 
 	}
 	connection, err := r.resolveConnection(ctx, resource)
 	if err != nil {
-		return r.reportFailure(ctx, resource, reasonForError(err), "Project release is blocked because the selected connection is unavailable.")
+		reason, message := connectionResolutionFailure(resource.Spec.Sentry, err)
+		return r.reportFailure(ctx, resource, reason, "Project release is blocked. "+message)
 	}
 	setProjectOwnershipStatus(resource, connection)
 	apiClient, found := r.Registry.Get(connection.Name)
 	if !found {
-		return r.reportFailure(ctx, resource, "ConnectionNotReady", "Project release is blocked until the selected connection is ready.")
+		return r.reportFailure(ctx, resource, "ConnectionNotReady", fmt.Sprintf("Project release is blocked until SentryConnection %q is Ready. Inspect its Ready condition and restore the connection runtime before retrying deletion.", connection.Name))
 	}
 	if resource.Spec.Lifecycle.OnDelete != sentryconfigurationv1alpha1.OnDeleteDeleteProject {
 		if err := r.reconcileRetainCleanup(ctx, resource, connection, apiClient); err != nil {
@@ -630,6 +632,13 @@ func (r *SentryProjectReconciler) resolveConnection(ctx context.Context, resourc
 		return nil, err
 	}
 	return connection, nil
+}
+
+func connectionResolutionFailure(name string, err error) (string, string) {
+	if apierrors.IsNotFound(err) {
+		return "SentryConnectionNotFound", fmt.Sprintf("SentryConnection %q referenced by spec.sentry does not exist. Create or restore that cluster-scoped SentryConnection; the project and its protected remote identity are preserved until the reference is available.", name)
+	}
+	return reasonForError(err), fmt.Sprintf("SentryConnection %q referenced by spec.sentry could not be read from the Kubernetes API. Retry after restoring API availability; no Sentry mutation was attempted.", name)
 }
 
 func connectionMutationFence(connection *sentryconfigurationv1alpha1.SentryConnection) (string, string) {

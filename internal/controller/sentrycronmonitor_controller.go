@@ -146,7 +146,7 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		reason := monitorReason(err)
 		message := monitorOperationFailureMessage(err, "Cron Monitor")
 		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, reason, message) {
-			ctrl.LoggerFrom(ctx).Error(err, "Cron Monitor cannot reach the requested state", "reason", reason)
+			logMonitorOperationFailure(ctrl.LoggerFrom(ctx), err, "Cron Monitor", reason, message)
 		}
 		return r.report(ctx, resource, false, reason, message, "")
 	}

@@ -164,10 +164,11 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 	}
 	if err != nil {
+		err = classifyUptimeCompatibilityFailure(err, project.Connection.Name, project.Connection.Spec.Compatibility.Alerts)
 		reason := monitorReason(err)
 		message := monitorOperationFailureMessage(err, "Uptime Monitor")
 		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, reason, message) {
-			ctrl.LoggerFrom(ctx).Error(err, "Uptime Monitor cannot reach the requested state", "reason", reason)
+			logMonitorOperationFailure(ctrl.LoggerFrom(ctx), err, "Uptime Monitor", reason, message)
 		}
 		return r.report(ctx, resource, false, reason, message, "")
 	}

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
 func TestMonitorProjectFailuresAreActionable(t *testing.T) {
@@ -55,5 +56,47 @@ func TestMonitorInputFailuresNameTheBrokenReference(t *testing.T) {
 	message := monitorOperationFailureMessage(inputErr, "Uptime Monitor")
 	if got := monitorReason(inputErr); got != "InputUnavailable" || !strings.Contains(message, "missing-key") || !strings.Contains(message, "sentry-uptime-inputs") {
 		t.Fatalf("input failure reason=%q message=%q", got, message)
+	}
+}
+
+func TestUptimeCompatibilityMismatchNamesProfileAndOperation(t *testing.T) {
+	apiErr := &sentryapi.APIError{Kind: sentryapi.ErrorNotFound, StatusCode: 404, Operation: "list-uptime-monitors"}
+	err := classifyUptimeCompatibilityFailure(apiErr, "sentry-24", "26.10.1")
+	if reason := monitorReason(err); reason != "UptimeAPIUnavailable" {
+		t.Fatalf("reason = %q", reason)
+	}
+	message := monitorOperationFailureMessage(err, "Uptime Monitor")
+	for _, expected := range []string{"sentry-24", "26.10.1", "list-uptime-monitors", "24.7.1"} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("message %q does not contain %q", message, expected)
+		}
+	}
+	if !monitorFailureIsActionable(err) {
+		t.Fatal("compatibility mismatch should use a concise actionable log")
+	}
+
+	objectErr := &sentryapi.APIError{Kind: sentryapi.ErrorNotFound, StatusCode: 404, Operation: "get-uptime-monitor"}
+	if got := classifyUptimeCompatibilityFailure(objectErr, "sentry-24", "26.10.1"); got != objectErr {
+		t.Fatal("an object-level 404 was incorrectly classified as an unavailable API")
+	}
+}
+
+func TestExpectedMonitorAPIFailuresUseConciseLogs(t *testing.T) {
+	for _, kind := range []sentryapi.ErrorKind{
+		sentryapi.ErrorUnauthorized,
+		sentryapi.ErrorPermissionDenied,
+		sentryapi.ErrorNotFound,
+		sentryapi.ErrorInvalid,
+		sentryapi.ErrorConflict,
+		sentryapi.ErrorRateLimited,
+	} {
+		if !monitorFailureIsActionable(&sentryapi.APIError{Kind: kind, Operation: "test"}) {
+			t.Fatalf("%s should use a concise actionable log", kind)
+		}
+	}
+	for _, kind := range []sentryapi.ErrorKind{sentryapi.ErrorServer, sentryapi.ErrorTimeout, sentryapi.ErrorTransport, sentryapi.ErrorDecode} {
+		if monitorFailureIsActionable(&sentryapi.APIError{Kind: kind, Operation: "test"}) {
+			t.Fatalf("%s should remain an error log", kind)
+		}
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -63,6 +64,29 @@ type monitorSecretInputError struct {
 }
 
 func (e *monitorSecretInputError) Error() string { return "monitor Secret input is unavailable" }
+
+type uptimeAPIUnavailableError struct {
+	Connection string
+	Profile    sentryv1alpha1.AlertCompatibilityProfile
+	Operation  string
+	cause      error
+}
+
+func (e *uptimeAPIUnavailableError) Error() string {
+	return "Sentry Uptime API endpoint is unavailable"
+}
+func (e *uptimeAPIUnavailableError) Unwrap() error { return e.cause }
+
+func classifyUptimeCompatibilityFailure(err error, connection string, profile sentryv1alpha1.AlertCompatibilityProfile) error {
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) || apiErr.Kind != sentryapi.ErrorNotFound {
+		return err
+	}
+	if apiErr.Operation != "list-uptime-monitors" && apiErr.Operation != "preflight-uptime-monitor" {
+		return err
+	}
+	return &uptimeAPIUnavailableError{Connection: connection, Profile: profile, Operation: apiErr.Operation, cause: err}
+}
 
 func recordMonitorAudit(ctx context.Context, sink audit.Sink, action audit.Action, local string, generation int64) error {
 	if sink == nil {
@@ -180,6 +204,10 @@ func monitorReason(err error) string {
 	if errors.As(err, &inputErr) {
 		return "InputUnavailable"
 	}
+	var uptimeErr *uptimeAPIUnavailableError
+	if errors.As(err, &uptimeErr) {
+		return "UptimeAPIUnavailable"
+	}
 	switch {
 	case errors.Is(err, errMonitorProjectDeleting):
 		return "ProjectDeleting"
@@ -219,6 +247,10 @@ func monitorOperationFailureMessage(err error, subject string) string {
 	if errors.As(err, &inputErr) {
 		return fmt.Sprintf("%s %s requires non-empty key %q in Secret %q in the monitor namespace.", subject, inputErr.Input, inputErr.Key, "sentry-uptime-inputs")
 	}
+	var uptimeErr *uptimeAPIUnavailableError
+	if errors.As(err, &uptimeErr) {
+		return fmt.Sprintf("SentryConnection %q selects compatibility profile %q, but the live server returned HTTP 404 for the required Uptime API operation %q. Verify that the connection URL points to Sentry 26.10.1 and set spec.compatibility.alerts to the actual Sentry profile; Uptime Monitors are unavailable on 24.7.1.", uptimeErr.Connection, uptimeErr.Profile, uptimeErr.Operation)
+	}
 	var apiErr *sentryapi.APIError
 	if sentryapi.AsAPIError(err, &apiErr) {
 		switch apiErr.Kind {
@@ -241,6 +273,37 @@ func monitorOperationFailureMessage(err error, subject string) string {
 		}
 	}
 	return subject + " could not be verified after the requested operation. Inspect the operator error log for the exact operation and correct the referenced value before retrying."
+}
+
+func logMonitorOperationFailure(log logr.Logger, err error, subject, reason, message string) {
+	if monitorFailureIsActionable(err) {
+		fields := []any{"reason", reason, "message", message}
+		var apiErr *sentryapi.APIError
+		if sentryapi.AsAPIError(err, &apiErr) {
+			fields = append(fields, "operation", apiErr.Operation, "httpStatus", apiErr.StatusCode)
+		}
+		log.Info(subject+" reconciliation blocked", fields...)
+		return
+	}
+	log.Error(err, subject+" cannot reach the requested state", "reason", reason)
+}
+
+func monitorFailureIsActionable(err error) bool {
+	var uptimeErr *uptimeAPIUnavailableError
+	if errors.As(err, &uptimeErr) {
+		return true
+	}
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Kind {
+	case sentryapi.ErrorUnauthorized, sentryapi.ErrorPermissionDenied, sentryapi.ErrorNotFound,
+		sentryapi.ErrorInvalid, sentryapi.ErrorConflict, sentryapi.ErrorRateLimited:
+		return true
+	default:
+		return false
+	}
 }
 
 func monitorProjectFailureMessage(err error) string {

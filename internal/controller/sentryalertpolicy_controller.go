@@ -12,6 +12,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -94,10 +95,22 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		policy.Finalizers = removeString(policy.Finalizers, sentryAlertPolicyFinalizer)
 		return ctrl.Result{}, r.Patch(ctx, policy, client.MergeFrom(base))
 	}
+	projects := &sentryv1alpha1.SentryProjectList{}
+	if err := r.List(ctx, projects); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := validation.AlertPolicy(policy.Spec); err != nil {
 		base := policy.DeepCopy()
 		policy.Status.ObservedGeneration = policy.Generation
+		policy.Status.Rollout = sentryv1alpha1.AlertPolicyRolloutStatus{}
+		for i := range projects.Items {
+			if projectReferencesPolicy(projects.Items[i].Spec, policy.Name) {
+				policy.Status.Rollout.DesiredProjects++
+				policy.Status.Rollout.FailedProjects++
+			}
+		}
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: policy.Generation, Reason: "SpecInvalid", Message: "The SentryAlertPolicy specification is invalid: " + err.Error()})
+		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "RolloutComplete", Status: metav1.ConditionFalse, ObservedGeneration: policy.Generation, Reason: "RolloutBlocked", Message: "Policy rollout is blocked until the invalid specification is corrected and Ready becomes True."})
 		if statusErr := r.Status().Patch(ctx, policy, client.MergeFrom(base)); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -106,10 +119,6 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	base := policy.DeepCopy()
 	policy.Status.ObservedGeneration = policy.Generation
-	projects := &sentryv1alpha1.SentryProjectList{}
-	if err := r.List(ctx, projects); err != nil {
-		return ctrl.Result{}, err
-	}
 	var desired, ready, failed, pending int32
 	for i := range projects.Items {
 		project := &projects.Items[i]
@@ -145,19 +154,26 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
-		status, reason, message = metav1.ConditionFalse, "SentryNotFound", "The selected SentryConnection does not exist."
+		status, reason, message = metav1.ConditionFalse, "SentryConnectionNotFound", alertPolicyMissingConnectionMessage(policy.Spec.Sentry)
 	}
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, ObservedGeneration: policy.Generation, Reason: reason, Message: message})
-	rolloutStatus, rolloutReason := metav1.ConditionTrue, "RolloutComplete"
-	if pending > 0 || failed > 0 {
+	rolloutStatus, rolloutReason, rolloutMessage := metav1.ConditionTrue, "RolloutComplete", "All policy-owned notification targets and alerts have been evaluated across consuming projects."
+	if status != metav1.ConditionTrue {
+		rolloutStatus, rolloutReason = metav1.ConditionFalse, "RolloutBlocked"
+		rolloutMessage = fmt.Sprintf("Policy rollout is blocked until Ready becomes True; resolve %s first.", reason)
+	} else if pending > 0 || failed > 0 {
 		rolloutStatus, rolloutReason = metav1.ConditionFalse, "RolloutIncomplete"
 	}
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "RolloutComplete", Status: rolloutStatus, ObservedGeneration: policy.Generation, Reason: rolloutReason, Message: "All policy-owned notification targets and alerts have been evaluated across consuming projects."})
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "RolloutComplete", Status: rolloutStatus, ObservedGeneration: policy.Generation, Reason: rolloutReason, Message: rolloutMessage})
 	if err := r.Status().Patch(ctx, policy, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, err
 	}
 	emitConditionChangesObserved(r.Recorder, r.Metrics, controllerAlertPolicy, policy, base.Status.Conditions, policy.Status.Conditions)
 	return alertPolicyRolloutResult(pending), nil
+}
+
+func alertPolicyMissingConnectionMessage(name string) string {
+	return fmt.Sprintf("SentryConnection %q referenced by spec.sentry does not exist. Create or restore that cluster-scoped connection before attaching this policy to projects.", name)
 }
 
 func alertPolicyFinalizerResult() ctrl.Result {
