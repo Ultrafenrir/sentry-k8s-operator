@@ -835,6 +835,12 @@ reference. A retryable Sentry outage or an ambiguous submitted mutation remains 
 pending/recovery reason and is retried without inventing success. Routine successful reconciles are
 compact INFO records; full component maps and controller internals are DEBUG-only.
 
+Expected project states such as an existing unmanaged slug, ownership conflict, Standby, rejected
+4xx request, rate limit, or externally deleted protected project emit one concise INFO transition
+without a stack trace. Unexpected protected-state corruption, Sentry 5xx responses, transport
+failures, timeouts, and incompatible response decoding remain ERROR records with diagnostic stack
+context.
+
 Common reasons:
 
 - `CredentialsRejected`: Sentry returned HTTP 401; rotate the referenced token.
@@ -851,6 +857,9 @@ Common reasons:
 - `ProjectCreationVerificationPending`: Sentry did not return a verifiable result for
   `create-project`; the operator reads the same unique slug and retries only after verifying that
   it remains absent. This is a recovery state, not permission to issue blind duplicate creates.
+- `ExternalDeleted`: a previously protected Sentry project disappeared. The operator does not issue
+  a blind replacement POST; status preserves the diagnosis, and deleting the CR releases its
+  finalizer after local protected state is cleaned.
 - `SpecInvalid` or `SpecIncompatible`: the message includes the exact rejected field path and the
   selected compatibility profile.
 - `UptimeAPIUnavailable`: the selected `26.10.1` profile reached a live server whose required

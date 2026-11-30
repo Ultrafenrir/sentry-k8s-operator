@@ -78,6 +78,46 @@ func TestModernCapabilitiesIncludeSessionPercentageIssueTrigger(t *testing.T) {
 	}
 }
 
+func TestExpectedProjectFailuresUseConciseLogs(t *testing.T) {
+	actionableReasons := []projectruntime.ErrorReason{
+		projectruntime.ReasonProjectAlreadyExists,
+		projectruntime.ReasonOwnershipConflict,
+		projectruntime.ReasonOwnershipLost,
+		projectruntime.ReasonConnectionStandby,
+		projectruntime.ReasonProjectStandby,
+		projectruntime.ReasonRevisionFenced,
+		projectruntime.ReasonRevisionConflict,
+		projectruntime.ReasonExternalDeleted,
+		projectruntime.ReasonPrimaryTeamImmutable,
+		projectruntime.ReasonCreationOutcomeUnknown,
+	}
+	for _, reason := range actionableReasons {
+		if !projectFailureIsActionable(&projectruntime.Error{Reason: reason}) {
+			t.Fatalf("%s should use a concise actionable log", reason)
+		}
+	}
+	if projectFailureIsActionable(&projectruntime.Error{Reason: projectruntime.ReasonInvalidState}) {
+		t.Fatal("invalid protected state must remain an error log")
+	}
+	for _, kind := range []sentryapi.ErrorKind{
+		sentryapi.ErrorUnauthorized,
+		sentryapi.ErrorPermissionDenied,
+		sentryapi.ErrorNotFound,
+		sentryapi.ErrorInvalid,
+		sentryapi.ErrorConflict,
+		sentryapi.ErrorRateLimited,
+	} {
+		if !projectFailureIsActionable(&sentryapi.APIError{Kind: kind, Operation: "test"}) {
+			t.Fatalf("%s should use a concise actionable log", kind)
+		}
+	}
+	for _, kind := range []sentryapi.ErrorKind{sentryapi.ErrorServer, sentryapi.ErrorTimeout, sentryapi.ErrorTransport, sentryapi.ErrorDecode} {
+		if projectFailureIsActionable(&sentryapi.APIError{Kind: kind, Operation: "test"}) {
+			t.Fatalf("%s should remain an error log", kind)
+		}
+	}
+}
+
 func TestReadOnlyProjectStatusDefersComponentsWithoutFalseInvalidReasons(t *testing.T) {
 	project := &sentryconfigurationv1alpha1.SentryProject{
 		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "payments", Generation: 7},

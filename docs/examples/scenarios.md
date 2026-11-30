@@ -144,6 +144,17 @@ on one alert. The resource reports `Ready=False/SpecInvalid`; a policy additiona
 `RolloutComplete=False/RolloutBlocked`. Correcting the same object resumes reconciliation. The
 operator does not require deleting and recreating the CR.
 
+## Remote project disappearance
+
+If an operator-owned Sentry project is deleted outside the operator, the next reconciliation
+reports `Ready=False/ExternalDeleted` and explains that it will not silently create a replacement
+for a protected identity. The same-slug lookup remains absent and no second create request is
+issued. Restore the exact protected project only when the original identity and ownership evidence
+can be recovered; otherwise delete the Kubernetes CR normally and create a deliberate new resource
+after resolving the naming and ownership decision. A CR in `ExternalDeleted` is not trapped by its
+finalizer: deletion cleans the local binding and claim without requiring the missing remote object
+to reappear.
+
 ## Monitor failures and recovery
 
 Start from the versioned Cron or Uptime file and change one input at a time:

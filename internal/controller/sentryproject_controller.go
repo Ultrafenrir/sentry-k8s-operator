@@ -23,6 +23,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -204,14 +205,7 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		failure := classifyProjectReconcileFailure(err, resource.Spec.Team)
 		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, failure.reason, failure.message) {
-			logf.FromContext(ctx).Error(errors.New("Sentry project operation failed"), "SentryProject cannot reach the requested state",
-				"project", req.NamespacedName.String(),
-				"reason", failure.reason,
-				"operation", failure.operation,
-				"errorKind", failure.errorKind,
-				"httpStatus", failure.httpStatus,
-				"requestID", failure.requestID,
-			)
+			logProjectOperationFailure(logf.FromContext(ctx), err, req.NamespacedName.String(), failure)
 		}
 		return r.reportFailure(ctx, resource, failure.reason, failure.message)
 	}
@@ -770,6 +764,58 @@ type projectReconcileFailure struct {
 	errorKind  sentryapi.ErrorKind
 	httpStatus int
 	requestID  string
+}
+
+func logProjectOperationFailure(log logr.Logger, err error, project string, failure projectReconcileFailure) {
+	fields := []any{
+		"project", project,
+		"reason", failure.reason,
+		"operation", failure.operation,
+		"errorKind", failure.errorKind,
+		"httpStatus", failure.httpStatus,
+		"requestID", failure.requestID,
+	}
+	if projectFailureIsActionable(err) {
+		// The deferred reconciliation-result logger emits the single default-level INFO
+		// transition with the same actionable status message. Keep the API details at
+		// DEBUG so expected ownership, 4xx, and recovery states do not add a duplicate
+		// record or a stack trace.
+		log.V(1).Info("SentryProject reconciliation blocked", fields...)
+		return
+	}
+	log.Error(err, "SentryProject cannot reach the requested state", fields...)
+}
+
+func projectFailureIsActionable(err error) bool {
+	var projectErr *projectruntime.Error
+	if errors.As(err, &projectErr) {
+		switch projectErr.Reason {
+		case projectruntime.ReasonProjectAlreadyExists,
+			projectruntime.ReasonOwnershipConflict,
+			projectruntime.ReasonOwnershipLost,
+			projectruntime.ReasonConnectionStandby,
+			projectruntime.ReasonProjectStandby,
+			projectruntime.ReasonRevisionFenced,
+			projectruntime.ReasonRevisionConflict,
+			projectruntime.ReasonExternalDeleted,
+			projectruntime.ReasonPrimaryTeamImmutable,
+			projectruntime.ReasonCreationOutcomeUnknown,
+			projectruntime.ReasonDeletionPending,
+			projectruntime.ReasonReleasePending:
+			return true
+		}
+	}
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Kind {
+	case sentryapi.ErrorUnauthorized, sentryapi.ErrorPermissionDenied, sentryapi.ErrorNotFound,
+		sentryapi.ErrorInvalid, sentryapi.ErrorConflict, sentryapi.ErrorRateLimited:
+		return true
+	default:
+		return false
+	}
 }
 
 func classifyProjectReconcileFailure(err error, team string) projectReconcileFailure {
