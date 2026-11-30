@@ -42,16 +42,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	sentryconfigurationv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
+	alertsruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/alerts"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/audit"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/controller"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -313,6 +316,26 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryuptimemonitor")
 		os.Exit(1)
 	}
+	// Run orphan maintenance only on the elected manager and only after the shared cache is
+	// synchronized. This prevents non-leader replicas from racing active reconciliation while
+	// still cleaning verified records left by older controller versions.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return nil
+		}
+		removed, cleanupErr := pruneOrphanedVerifiedAlertJournals(ctx, mgr.GetClient(), bindingStore)
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		if removed > 0 {
+			setupLog.Info("Removed orphaned verified alert journals", "count", removed)
+		}
+		<-ctx.Done()
+		return nil
+	})); err != nil {
+		setupLog.Error(err, "Failed to register protected-state maintenance")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -329,6 +352,34 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func pruneOrphanedVerifiedAlertJournals(ctx context.Context, kube client.Client, journal sentryapi.OperationJournal) (int, error) {
+	connections := &sentryconfigurationv1alpha1.SentryConnectionList{}
+	if err := kube.List(ctx, connections); err != nil {
+		return 0, err
+	}
+	organizations := make(map[string]string, len(connections.Items))
+	for index := range connections.Items {
+		connection := &connections.Items[index]
+		organizations[connection.Name] = connection.Spec.Organization
+	}
+	projects := &sentryconfigurationv1alpha1.SentryProjectList{}
+	if err := kube.List(ctx, projects); err != nil {
+		return 0, err
+	}
+	active := make([]alertsruntime.ProjectScope, 0, len(projects.Items))
+	unresolvedSlugs := make(map[string]bool)
+	for index := range projects.Items {
+		project := &projects.Items[index]
+		organization, found := organizations[project.Spec.Sentry]
+		if !found || organization == "" {
+			unresolvedSlugs[project.Name] = true
+			continue
+		}
+		active = append(active, alertsruntime.ProjectScope{Organization: organization, ProjectSlug: project.Name})
+	}
+	return alertsruntime.PruneOrphanedVerifiedJournals(ctx, journal, active, unresolvedSlugs)
 }
 
 func verifyRequiredCRDs(mapper meta.RESTMapper) error {

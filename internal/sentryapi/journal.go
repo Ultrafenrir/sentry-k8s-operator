@@ -56,3 +56,10 @@ type OperationJournalCleaner interface {
 type OperationJournalPruner interface {
 	PruneVerifiedOperations(ctx context.Context, keyPrefix string, keep []string) error
 }
+
+// OperationJournalLister is an optional protected-state maintenance extension. Callers must
+// aggregate or compare these records in memory and must never expose keys, hashes, or revisions
+// through public status, metrics, events, or logs.
+type OperationJournalLister interface {
+	ListOperations(ctx context.Context) ([]Operation, error)
+}

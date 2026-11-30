@@ -440,6 +440,22 @@ func TestPruneVerifiedOperationsKeepsCurrentAndUncertainJournals(t *testing.T) {
 	}
 }
 
+func TestListOperationsReturnsValidatedProtectedJournals(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ctx := context.Background()
+	for _, key := range []string{"alerts:ensure:company:checkout:first", "alerts:update:company:checkout:second"} {
+		operation := sentryapi.Operation{Key: key, Kind: "Alert", LocalResource: "checkout/rule", IdempotencyHash: "abcd", Phase: sentryapi.OperationPlanned, Revision: 1}
+		if err := store.CompareAndSwap(ctx, 0, operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	operations, err := store.ListOperations(ctx)
+	if err != nil || len(operations) != 2 {
+		t.Fatalf("operations=%d err=%v", len(operations), err)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	scheme := runtime.NewScheme()

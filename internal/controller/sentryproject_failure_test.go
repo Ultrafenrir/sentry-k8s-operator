@@ -47,8 +47,8 @@ func TestClassifyProjectCreateFailures(t *testing.T) {
 		{
 			name:       "ambiguous timeout",
 			err:        &projectruntime.Error{Reason: projectruntime.ReasonCreationOutcomeUnknown},
-			wantReason: "CreationOutcomeUnknown",
-			wantText:   "retry safely",
+			wantReason: "ProjectCreationVerificationPending",
+			wantText:   "retry only after",
 		},
 	}
 	for _, test := range tests {

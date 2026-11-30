@@ -69,6 +69,26 @@ func TestReconciliationStateAndFalseConditionCount(t *testing.T) {
 	}
 }
 
+func TestReconciliationTransitionLogIsDeduplicatedAcrossWatchRace(t *testing.T) {
+	now := time.Now()
+	object := &sentryv1alpha1.SentryProject{ObjectMeta: metav1.ObjectMeta{UID: "project-log-dedupe", Generation: 7}}
+	ready := &metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "TeamNotFound", Message: "team payments is unavailable"}
+	if !claimReconcileTransitionLog(object, ready, now) {
+		t.Fatal("first transition log was suppressed")
+	}
+	if claimReconcileTransitionLog(object, ready, now.Add(time.Second)) {
+		t.Fatal("duplicate transition log was not suppressed")
+	}
+	object.Generation++
+	if !claimReconcileTransitionLog(object, ready, now.Add(2*time.Second)) {
+		t.Fatal("new-generation transition log was suppressed")
+	}
+	object.Generation--
+	if !claimReconcileTransitionLog(object, ready, now.Add(reconcileTransitionLogDedupeWindow+time.Second)) {
+		t.Fatal("transition log was not admitted after the dedupe window")
+	}
+}
+
 func TestMonitorLogOutcomeDoesNotReuseStaleReadyConditionDuringDeletion(t *testing.T) {
 	t.Parallel()
 	ready := &metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "MonitorReady", Message: "stale ready message"}

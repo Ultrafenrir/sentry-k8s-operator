@@ -163,6 +163,24 @@ func (s *Store) PruneVerifiedOperations(ctx context.Context, keyPrefix string, k
 	return nil
 }
 
+// ListOperations returns validated protected journals for in-memory maintenance decisions.
+// Callers must not log or publish the returned protected keys and hashes.
+func (s *Store) ListOperations(ctx context.Context) ([]sentryapi.Operation, error) {
+	secrets := &corev1.SecretList{}
+	if err := s.Client.List(ctx, secrets, client.InNamespace(s.Namespace), client.MatchingLabels{recordTypeLabel: recordOperation}); err != nil {
+		return nil, err
+	}
+	result := make([]sentryapi.Operation, 0, len(secrets.Items))
+	for index := range secrets.Items {
+		var operation sentryapi.Operation
+		if err := decodeSecret(&secrets.Items[index], recordOperation, &operation); err != nil || validateOperation(operation) != nil {
+			return nil, ErrInvalidRecord
+		}
+		result = append(result, operation)
+	}
+	return result, nil
+}
+
 func validateOperation(operation sentryapi.Operation) error {
 	if operation.Key == "" || len(operation.Key) > 1024 || operation.Kind == "" || len(operation.Kind) > 128 || operation.LocalResource == "" || len(operation.LocalResource) > 512 || strings.ContainsAny(operation.Key+operation.Kind+operation.LocalResource, "\r\n\x00") || operation.Revision <= 0 {
 		return ErrInvalidRecord

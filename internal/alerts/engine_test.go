@@ -749,3 +749,83 @@ func (f *fakeJournal) CompareAndSwap(_ context.Context, previousRevision int64, 
 	f.operations[next.Key] = next
 	return nil
 }
+
+func (f *fakeJournal) PruneVerifiedOperations(_ context.Context, prefix string, keep []string) error {
+	retained := make(map[string]bool, len(keep))
+	for _, key := range keep {
+		retained[key] = true
+	}
+	for key, operation := range f.operations {
+		if strings.HasPrefix(key, prefix) && !retained[key] && operation.Phase == sentryapi.OperationVerified {
+			delete(f.operations, key)
+		}
+	}
+	return nil
+}
+
+func (f *fakeJournal) ListOperations(context.Context) ([]sentryapi.Operation, error) {
+	result := make([]sentryapi.Operation, 0, len(f.operations))
+	for _, operation := range f.operations {
+		result = append(result, operation)
+	}
+	return result, nil
+}
+
+func (f *fakeJournal) DeleteOperation(_ context.Context, key string) error {
+	operation, found := f.operations[key]
+	if !found {
+		return nil
+	}
+	if operation.Phase != sentryapi.OperationVerified {
+		return errors.New("refusing to delete uncertain journal")
+	}
+	delete(f.operations, key)
+	return nil
+}
+
+func TestPruneVerifiedJournalsRemovesOnlyCompletedProjectAlertOperations(t *testing.T) {
+	t.Parallel()
+	journal := newFakeJournal()
+	input := Input{Organization: "company", ProjectSlug: "checkout"}
+	for _, kind := range []string{"ensure", "update", "toggle", "delete"} {
+		key := operationKey(kind, input, "rule")
+		journal.operations[key] = sentryapi.Operation{Key: key, Phase: sentryapi.OperationVerified}
+	}
+	pendingKey := operationKey("ensure", input, "pending")
+	journal.operations[pendingKey] = sentryapi.Operation{Key: pendingKey, Phase: sentryapi.OperationSubmitted}
+	otherKey := operationKey("ensure", Input{Organization: "company", ProjectSlug: "other"}, "rule")
+	journal.operations[otherKey] = sentryapi.Operation{Key: otherKey, Phase: sentryapi.OperationVerified}
+
+	if err := PruneVerifiedJournals(context.Background(), journal, input.Organization, input.ProjectSlug); err != nil {
+		t.Fatal(err)
+	}
+	if len(journal.operations) != 2 || journal.operations[pendingKey].Phase != sentryapi.OperationSubmitted || journal.operations[otherKey].Phase != sentryapi.OperationVerified {
+		t.Fatalf("journals after prune = %#v", journal.operations)
+	}
+}
+
+func TestPruneOrphanedVerifiedJournalsKeepsLiveAndUncertainOperations(t *testing.T) {
+	t.Parallel()
+	journal := newFakeJournal()
+	operation := func(organization, project string, phase sentryapi.OperationPhase) sentryapi.Operation {
+		key := operationKey("ensure", Input{Organization: organization, ProjectSlug: project}, "rule")
+		return sentryapi.Operation{Key: key, Phase: phase}
+	}
+	live := operation("company", "live", sentryapi.OperationVerified)
+	unresolved := operation("company", "missing-connection", sentryapi.OperationVerified)
+	submitted := operation("company", "orphan", sentryapi.OperationSubmitted)
+	submitted.Key = operationKey("update", Input{Organization: "company", ProjectSlug: "orphan"}, "rule")
+	orphan := operation("company", "orphan", sentryapi.OperationVerified)
+	for _, item := range []sentryapi.Operation{live, unresolved, submitted, orphan} {
+		journal.operations[item.Key] = item
+	}
+
+	removed, err := PruneOrphanedVerifiedJournals(context.Background(), journal,
+		[]ProjectScope{{Organization: "company", ProjectSlug: "live"}}, map[string]bool{"missing-connection": true})
+	if err != nil || removed != 1 {
+		t.Fatalf("removed=%d err=%v", removed, err)
+	}
+	if len(journal.operations) != 3 || journal.operations[live.Key].Phase != sentryapi.OperationVerified || journal.operations[unresolved.Key].Phase != sentryapi.OperationVerified || journal.operations[submitted.Key].Phase != sentryapi.OperationSubmitted {
+		t.Fatalf("journals after orphan prune = %#v", journal.operations)
+	}
+}

@@ -300,6 +300,12 @@ operator has no Secret list/watch permission and cannot delete a differently nam
 Optional project inputs and Uptime request values use the separately pre-created, read-only
 `sentry-project-inputs` and `sentry-uptime-inputs` Secrets.
 
+Protected controller Secrets are bounded recovery state, not an audit history. Successful alert
+operations are removed after the project binding is durable; leader-only startup maintenance
+removes verified orphan journals left by an older controller, while `Planned`, `Submitted`, and
+`Failed` intents are retained for safe recovery. External mutations are recorded as redacted
+structured `mutation-audit` logs instead of one Secret per event.
+
 ## Ownership and adoption
 
 `SentryConnection.spec.ownership` coordinates multiple operator installations. `Active` may

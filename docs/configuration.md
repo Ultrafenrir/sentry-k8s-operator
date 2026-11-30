@@ -755,9 +755,10 @@ guarantee that the self-hosted backend enabled the required service.
 The operator namespace contains bounded protected Secrets for project bindings, slug claims,
 monitor bindings, and active mutation journals. These records contain remote identities and
 ownership evidence, are not public API, and must be included in the cluster's protected backup.
-Do not edit or decode them during normal operation. Successful steady state prunes obsolete
-journals; an ambiguous submitted mutation is retained until exact read-after-write evidence makes
-retry or cleanup safe.
+Do not edit or decode them during normal operation. Successful steady state prunes verified alert
+and obsolete revision journals after the protected binding is durable. Planned, submitted, or
+definitively failed intents are retained until exact read-after-write evidence makes retry or
+cleanup safe; they are never removed merely to reduce a Secret count.
 
 The operator does not create one audit Secret per event. External mutations emit structured
 `mutation-audit` log entries with `component`, `action`, `outcome`, `reason`, `localResource`, and
@@ -817,6 +818,9 @@ Common reasons:
 - `SentryConnectionNotFound`: the project names the missing cluster-scoped connection from
   `spec.sentry`, preserves its protected remote identity, and resumes automatically after that
   connection is restored.
+- `ProjectCreationVerificationPending`: Sentry did not return a verifiable result for
+  `create-project`; the operator reads the same unique slug and retries only after verifying that
+  it remains absent. This is a recovery state, not permission to issue blind duplicate creates.
 - `SpecInvalid` or `SpecIncompatible`: the message includes the exact rejected field path and the
   selected compatibility profile.
 - `UptimeAPIUnavailable`: the selected `26.10.1` profile reached a live server whose required

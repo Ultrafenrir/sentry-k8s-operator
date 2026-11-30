@@ -720,7 +720,8 @@ func classifyProjectReconcileFailure(err error, team string) projectReconcileFai
 	if errors.As(err, &projectErr) {
 		switch projectErr.Reason {
 		case projectruntime.ReasonCreationOutcomeUnknown:
-			failure.message = "Sentry did not return a verifiable result after the project create request. The operator will check for the project and retry safely with the same unique slug if it is still absent."
+			failure.reason = "ProjectCreationVerificationPending"
+			failure.message = "The Sentry create-project request did not return a verifiable result. The operator will read the same unique project slug and retry only after it verifies that the project is still absent."
 		case projectruntime.ReasonProjectAlreadyExists:
 			failure.message = "A Sentry project with this slug already exists but is not owned by this resource. Choose Reject, Standby, or guarded Adopt in the SentryConnection projectManagement policy."
 		case projectruntime.ReasonOwnershipConflict:
@@ -745,6 +746,9 @@ func classifyProjectReconcileFailure(err error, team string) projectReconcileFai
 				failure.errorKind = apiErr.Kind
 				failure.httpStatus = apiErr.StatusCode
 				failure.requestID = apiErr.RequestID
+				if apiErr.Operation != "" {
+					failure.message = "Sentry operation " + apiErr.Operation + " did not return a verifiable result. The operator will read the same unique project slug and retry only after it verifies that the project is still absent."
+				}
 			}
 			return failure
 		}

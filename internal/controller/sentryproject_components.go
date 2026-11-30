@@ -1075,7 +1075,11 @@ func (r *SentryProjectReconciler) reconcileAlerts(ctx context.Context, resource 
 		return alertsruntime.Result{Statuses: map[string]alertsruntime.Status{"": {State: alertsruntime.StateError, Reason: "AlertStateUnavailable", Err: err}}}
 	}
 	if resource.Spec.Alerts == nil && len(record.Binding.Alerts) == 0 && len(destinationCleanup) == 0 {
-		return alertsruntime.Result{}
+		result := alertsruntime.Result{}
+		if err := alertsruntime.PruneVerifiedJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
+			result.Statuses = map[string]alertsruntime.Status{"": {State: alertsruntime.StateError, Reason: "AlertJournalCleanupFailed", Err: err}}
+		}
+		return result
 	}
 	desiredCount := 0
 	if resource.Spec.Alerts != nil {
@@ -1135,14 +1139,23 @@ func (r *SentryProjectReconciler) reconcileAlerts(ctx context.Context, resource 
 	}
 	next.AlertPolicy = appliedPolicyBinding(application)
 	next.AlertPolicies = appliedPolicyBindings(application)
-	if reflect.DeepEqual(record.Binding.Alerts, next.Alerts) && reflect.DeepEqual(record.Binding.Tombstones, next.Tombstones) && reflect.DeepEqual(record.Binding.PinnedAdapters, next.PinnedAdapters) && reflect.DeepEqual(record.Binding.AlertPolicy, next.AlertPolicy) && reflect.DeepEqual(record.Binding.AlertPolicies, next.AlertPolicies) {
-		return result
-	}
-	if err := r.persistAlertBinding(ctx, resource, connection, record, next); err != nil {
-		if result.Statuses == nil {
-			result.Statuses = make(map[string]alertsruntime.Status)
+	bindingChanged := !reflect.DeepEqual(record.Binding.Alerts, next.Alerts) || !reflect.DeepEqual(record.Binding.Tombstones, next.Tombstones) || !reflect.DeepEqual(record.Binding.PinnedAdapters, next.PinnedAdapters) || !reflect.DeepEqual(record.Binding.AlertPolicy, next.AlertPolicy) || !reflect.DeepEqual(record.Binding.AlertPolicies, next.AlertPolicies)
+	if bindingChanged {
+		if err := r.persistAlertBinding(ctx, resource, connection, record, next); err != nil {
+			if result.Statuses == nil {
+				result.Statuses = make(map[string]alertsruntime.Status)
+			}
+			result.Statuses[""] = alertsruntime.Status{State: alertsruntime.StateError, Reason: "AlertStatePersistFailed", Err: err}
+			return result
 		}
-		result.Statuses[""] = alertsruntime.Status{State: alertsruntime.StateError, Reason: "AlertStatePersistFailed", Err: err}
+	}
+	if result.Err() == nil {
+		if err := alertsruntime.PruneVerifiedJournals(ctx, r.Bindings, connection.Spec.Organization, record.Binding.Slug); err != nil {
+			if result.Statuses == nil {
+				result.Statuses = make(map[string]alertsruntime.Status)
+			}
+			result.Statuses[""] = alertsruntime.Status{State: alertsruntime.StateError, Reason: "AlertJournalCleanupFailed", Err: err}
+		}
 	}
 	return result
 }

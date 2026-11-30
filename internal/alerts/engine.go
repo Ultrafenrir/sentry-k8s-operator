@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/audit"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
@@ -245,6 +246,80 @@ type Engine struct {
 	Adapter Adapter
 	Journal sentryapi.OperationJournal
 	Audit   audit.Sink
+}
+
+// ProjectScope identifies a readable Sentry project coordinate without a remote identity.
+type ProjectScope struct {
+	Organization string
+	ProjectSlug  string
+}
+
+// PruneVerifiedJournals removes completed alert mutation intents after the corresponding
+// protected project binding has been persisted. Planned, submitted, and failed intents are
+// retained by the journal implementation so interrupted or definitively rejected operations
+// remain recoverable and inspectable.
+func PruneVerifiedJournals(ctx context.Context, journal sentryapi.OperationJournal, organization, projectSlug string) error {
+	pruner, ok := journal.(sentryapi.OperationJournalPruner)
+	if !ok {
+		return nil
+	}
+	if organization == "" || projectSlug == "" || strings.ContainsAny(organization+projectSlug, ":\r\n\x00") {
+		return ErrInvalidInput
+	}
+	for _, kind := range []string{"ensure", "update", "toggle", "delete"} {
+		if err := pruner.PruneVerifiedOperations(ctx, operationPrefix(kind, organization, projectSlug), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PruneOrphanedVerifiedJournals removes completed alert intents for projects that no longer have
+// a Kubernetes resource. It is an upgrade cleanup for records left by older controllers. Any live
+// project whose connection is temporarily missing protects every matching slug conservatively.
+// Non-verified phases are never passed to the cleaner.
+func PruneOrphanedVerifiedJournals(ctx context.Context, journal sentryapi.OperationJournal, active []ProjectScope, unresolvedSlugs map[string]bool) (int, error) {
+	lister, listOK := journal.(sentryapi.OperationJournalLister)
+	cleaner, cleanOK := journal.(sentryapi.OperationJournalCleaner)
+	if !listOK || !cleanOK {
+		return 0, nil
+	}
+	activeScopes := make(map[string]bool, len(active))
+	for _, scope := range active {
+		if scope.Organization == "" || scope.ProjectSlug == "" {
+			return 0, ErrInvalidInput
+		}
+		activeScopes[scope.Organization+"\x00"+scope.ProjectSlug] = true
+	}
+	operations, err := lister.ListOperations(ctx)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, operation := range operations {
+		organization, projectSlug, alertOperation := alertOperationScope(operation)
+		if !alertOperation || operation.Phase != sentryapi.OperationVerified || activeScopes[organization+"\x00"+projectSlug] || unresolvedSlugs[projectSlug] {
+			continue
+		}
+		if err := cleaner.DeleteOperation(ctx, operation.Key); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+func alertOperationScope(operation sentryapi.Operation) (string, string, bool) {
+	parts := strings.SplitN(operation.Key, ":", 5)
+	if len(parts) != 5 || parts[0] != "alerts" || parts[2] == "" || parts[3] == "" || parts[4] == "" {
+		return "", "", false
+	}
+	switch parts[1] {
+	case "ensure", "update", "toggle", "delete":
+		return parts[2], parts[3], true
+	default:
+		return "", "", false
+	}
 }
 
 func (e *Engine) Reconcile(ctx context.Context, input Input) (result Result) {
@@ -869,7 +944,12 @@ func destinationReferences(desired Desired) []string {
 }
 
 func operationKey(kind string, input Input, key string) string {
-	return "alerts:" + kind + ":" + input.Organization + ":" + input.ProjectSlug + ":" + key
+	return operationPrefix(kind, input.Organization, input.ProjectSlug) + key
+
+}
+
+func operationPrefix(kind, organization, projectSlug string) string {
+	return "alerts:" + kind + ":" + organization + ":" + projectSlug + ":"
 }
 
 func mutationHash(values ...string) string {

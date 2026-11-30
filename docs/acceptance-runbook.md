@@ -114,6 +114,9 @@ A release candidate passes only when all of the following are true:
 - create, update, disable, delete, Retain, three restarts, and post-restart mutation have passed;
 - every public setting has browser evidence, with the one documented Uptime API-only exception;
 - no duplicate, orphaned, or reassigned managed object exists;
+- verified alert operation journals do not accumulate after create/update/delete, orphaned
+  verified journals from an older controller are pruned on leader startup, and uncertain journals
+  survive a restart;
 - both versioned examples pass cross-field/profile validation, Helm lint/render, and server-side
   generated-CRD admission;
 - `make test`, `make lint`, `make verify-english`, and `git diff --check` pass;

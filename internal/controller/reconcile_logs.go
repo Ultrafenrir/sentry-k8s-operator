@@ -18,6 +18,8 @@ package controller
 
 import (
 	"sort"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -31,6 +33,13 @@ import (
 
 const monitorDeletionVerificationMessage = "The finalizer remains in place while the pinned Sentry monitor identity is verified deleted for a stable 30-second window."
 
+const reconcileTransitionLogDedupeWindow = 10 * time.Second
+
+var recentReconcileTransitionLogs = struct {
+	sync.Mutex
+	values map[string]time.Time
+}{values: map[string]time.Time{}}
+
 func logConnectionReconcile(log logr.Logger, req ctrl.Request, connection *sentryv1alpha1.SentryConnection, resourceFound bool, readyBefore *metav1.Condition, registry *connectionruntime.Registry, result ctrl.Result, reconcileErr error) {
 	clientLoaded := false
 	if registry != nil && connection.Name != "" {
@@ -38,9 +47,7 @@ func logConnectionReconcile(log logr.Logger, req ctrl.Request, connection *sentr
 	}
 	ready := meta.FindStatusCondition(connection.Status.Conditions, "Ready")
 	state := reconciliationState(resourceFound, false, ready, reconcileErr)
-	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(readyBefore, ready)) {
-		log = log.V(1)
-	}
+	log = reconciliationResultLogger(log, connection, state, readyBefore, ready, time.Now())
 	log.Info("SentryConnection reconciliation result",
 		"connection", req.Name,
 		"state", state,
@@ -57,9 +64,7 @@ func logConnectionReconcile(log logr.Logger, req ctrl.Request, connection *sentr
 func logProjectReconcile(log logr.Logger, req ctrl.Request, project *sentryv1alpha1.SentryProject, resourceFound bool, readyBefore *metav1.Condition, result ctrl.Result, reconcileErr error) {
 	ready := meta.FindStatusCondition(project.Status.Conditions, "Ready")
 	state := reconciliationState(resourceFound, !project.DeletionTimestamp.IsZero(), ready, reconcileErr)
-	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(readyBefore, ready)) {
-		log = log.V(1)
-	}
+	log = reconciliationResultLogger(log, project, state, readyBefore, ready, time.Now())
 	log.Info("SentryProject reconciliation result",
 		"project", req.NamespacedName.String(),
 		"state", state,
@@ -100,9 +105,7 @@ func logAlertPolicyReconcile(log logr.Logger, req ctrl.Request, policy *sentryv1
 	ready := meta.FindStatusCondition(policy.Status.Conditions, "Ready")
 	rollout := meta.FindStatusCondition(policy.Status.Conditions, "RolloutComplete")
 	state := reconciliationState(resourceFound, !policy.DeletionTimestamp.IsZero(), ready, reconcileErr)
-	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(readyBefore, ready)) {
-		log = log.V(1)
-	}
+	log = reconciliationResultLogger(log, policy, state, readyBefore, ready, time.Now())
 	log.Info("SentryAlertPolicy reconciliation result",
 		"policy", req.Name,
 		"state", state,
@@ -125,9 +128,7 @@ func logCronMonitorReconcile(log logr.Logger, req ctrl.Request, monitor *sentryv
 	if state == "Deleting" && reason == "DeletionVerificationPending" {
 		log = log.V(1)
 	}
-	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(readyBefore, ready)) {
-		log = log.V(1)
-	}
+	log = reconciliationResultLogger(log, monitor, state, readyBefore, ready, time.Now())
 	log.Info("SentryCronMonitor reconciliation result",
 		"monitor", req.NamespacedName.String(),
 		"state", state,
@@ -147,9 +148,7 @@ func logUptimeMonitorReconcile(log logr.Logger, req ctrl.Request, monitor *sentr
 	if state == "Deleting" && reason == "DeletionVerificationPending" {
 		log = log.V(1)
 	}
-	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(readyBefore, ready)) {
-		log = log.V(1)
-	}
+	log = reconciliationResultLogger(log, monitor, state, readyBefore, ready, time.Now())
 	log.Info("SentryUptimeMonitor reconciliation result",
 		"monitor", req.NamespacedName.String(),
 		"state", state,
@@ -195,6 +194,39 @@ func reconciliationState(found, deleting bool, ready *metav1.Condition, reconcil
 		return "Ready"
 	}
 	return "Blocked"
+}
+
+// reconciliationResultLogger keeps successful and unchanged results at DEBUG and emits only one
+// INFO record for a user-visible blocked transition. Two independent watch sources may reconcile
+// the same generation before the first status patch reaches the informer cache; that race must not
+// duplicate an otherwise identical operator log entry.
+func reconciliationResultLogger(log logr.Logger, object metav1.Object, state string, before, ready *metav1.Condition, now time.Time) logr.Logger {
+	if state == "Ready" || state == "NotFound" || (state == "Pending" && conditionReason(ready) == "") || (state == "Blocked" && sameConditionResult(before, ready)) {
+		return log.V(1)
+	}
+	if state == "Blocked" && !claimReconcileTransitionLog(object, ready, now) {
+		return log.V(1)
+	}
+	return log
+}
+
+func claimReconcileTransitionLog(object metav1.Object, ready *metav1.Condition, now time.Time) bool {
+	if object == nil || ready == nil || object.GetUID() == "" {
+		return true
+	}
+	key := string(object.GetUID()) + "\x00" + strconv.FormatInt(object.GetGeneration(), 10) + "\x00" + ready.Reason + "\x00" + ready.Message
+	recentReconcileTransitionLogs.Lock()
+	defer recentReconcileTransitionLogs.Unlock()
+	for existing, claimedAt := range recentReconcileTransitionLogs.values {
+		if now.Sub(claimedAt) > reconcileTransitionLogDedupeWindow {
+			delete(recentReconcileTransitionLogs.values, existing)
+		}
+	}
+	if claimedAt, found := recentReconcileTransitionLogs.values[key]; found && now.Sub(claimedAt) <= reconcileTransitionLogDedupeWindow {
+		return false
+	}
+	recentReconcileTransitionLogs.values[key] = now
+	return true
 }
 
 func falseConditionCount(conditions []metav1.Condition, excluded ...string) int {
