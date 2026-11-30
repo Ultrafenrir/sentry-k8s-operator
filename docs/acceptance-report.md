@@ -1,0 +1,169 @@
+# Acceptance evidence report
+
+This report records the acceptance evidence for the source at commit `50b8b32` and the public
+`v1alpha1` API on 2026-11-30. It complements the reproducible
+[acceptance runbook](acceptance-runbook.md); it is not a promise that an unlisted Sentry or
+Kubernetes version behaves identically.
+
+## Evidence standard
+
+A Kubernetes `Ready=True` condition was never accepted on its own. A successful external
+operation required all applicable evidence below:
+
+1. the CRD was established and the object observed its current generation;
+2. status and Events named the exact operation and readable reference;
+3. controller logs contained a bounded transition without credentials, DSNs, protected remote
+   identities, or raw Secret data;
+4. the Sentry public API and browser UI showed the expected remote value and object count; and
+5. update, invalid input, correction, drift, deletion, and retention behavior were exercised where
+   the resource supports those operations.
+
+Expected validation and Sentry 4xx failures must be concise status transitions, not stack traces.
+Unexpected transport, decode, protected-state, or Sentry 5xx failures remain errors.
+
+## Tested targets
+
+| Target | Evidence |
+| --- | --- |
+| Sentry SaaS | Live isolated organization on 2026-11-19: project lifecycle, issue workflow, Client Key and DSN, Cron, Uptime, adoption, policy cleanup, and guarded deletion. SaaS is API-compatible where those public endpoints match a pinned profile; it is not a third compatibility profile. |
+| Sentry 26.10.1 | Live feature-complete self-hosted stand: all five CRDs, every managed project component, all supported modern alert variants, Application Metrics, Cron, Uptime, integration catalogs, restarts, retention, and cleanup. |
+| Sentry 24.7.1 | Live self-hosted stand: project lifecycle and settings, legacy-compatible issue and metric alerts, Client Keys and DSN, access, ownership, symbol sources, code mappings, Cron, adoption, retention, restart recovery, and cleanup. Uptime was rejected before mutation. |
+| Kubernetes | Fresh kind chart lifecycle plus controller envtest against Kubernetes 1.35 and 1.36. Older install-time rendering remains best-effort as described in [project status](project-status.md). |
+
+The compatibility values are exactly `24.7.1` and `26.10.1`. They are not prefixes or inferred
+version ranges.
+
+## Installation and CRD evidence
+
+`make verify-helm-lifecycle` installed the chart into a new kind cluster, established all five
+CRDs before controller startup, reached `ConnectionVerified`, found no missing-kind controller
+error, uninstalled release-owned resources while retaining Helm `crds/` resources, and repeated a
+successful installation. The accepted cluster subsequently reported:
+
+| CRD | Established | Stored version |
+| --- | --- | --- |
+| `sentryconnections.sentryconfiguration.io` | `True` | `v1alpha1` |
+| `sentryprojects.sentryconfiguration.io` | `True` | `v1alpha1` |
+| `sentryalertpolicies.sentryconfiguration.io` | `True` | `v1alpha1` |
+| `sentrycronmonitors.sentryconfiguration.io` | `True` | `v1alpha1` |
+| `sentryuptimemonitors.sentryconfiguration.io` | `True` | `v1alpha1` |
+
+The chart upgrade lane also preserved exactly one real project and protected binding while
+migrating the previous alpha schema, upgrading the CRDs and controller, restarting, and finally
+performing guarded remote deletion. Binary rollback across that documented alpha schema break is
+not supported.
+
+## Resource acceptance matrix
+
+| Resource or component | Positive and update evidence | Invalid and recovery evidence | Lifecycle evidence |
+| --- | --- | --- | --- |
+| `SentryConnection` | Token and private CA inputs, organization probe, both pinned profiles, integration catalogs, Active/Standby fencing. | Missing Secret/key, rejected token, insufficient scope, wrong organization, malformed URL, DNS/timeout, HTTP/TLS mismatch, untrusted certificate, invalid CA, profile/API mismatch; every case recovered on the same CR. | Deletion while a protected project remained produced `SentryConnectionNotFound`; recreating the connection restored the same project identity. |
+| `SentryProject` identity | Managed create, guarded Adopt, Reject, Standby, pause, drift repair, immutable team protection. | Missing connection/team, ownership conflict, protected remote disappearance, ambiguous create response, definitive 4xx, and valid-to-invalid-to-valid references. | `Retain` plus same-resource reclaim and `DeleteProject` passed on both pinned versions; invalid and externally missing projects deleted without manual finalizer removal. |
+| Project settings | Behavior, filters, PII, grouping, symbolication, email subject prefix/template, digest, security token/header, TLS verification, source fetching, ownership rules, access grants, and all documented custom symbol sources. | Schema and cross-field invalid values, missing Secret inputs, missing teams, incompatible modern fields, deliberate remote drift, and remote child loss. | Omitted blocks remained unmanaged; explicit empty maps removed only operator-owned children. |
+| Client Keys and DSN | Default/existing and managed keys, rotation revision, active state, rate limits, loader settings, single publisher, DSN fallback. | Missing existing key, duplicate publisher, missing inputs, and remote drift. | Explicit removal preserved Sentry's unmanaged default key; Retain removed namespace-local output; chart RBAC can delete only the fixed `sentry-dsn` Secret name. |
+| Code mappings | Create, update, delete/re-add, repository alias resolution, remote loss, and drift on both versions. | Missing installation/repository and externally deleted mapping produced exact field and operation diagnostics. | Completed operation journals stayed bounded. |
+| `SentryAlertPolicy` and project-local alerts | Complete supported issue/metric action, filter, trigger, frequency, threshold, severity, destination, and owner matrices on both profiles; modern run reached 34 of 34 alerts ready. | Missing connection/team/destination, incompatible field, local/policy conflict, invalid selector, external deletion, stale pair, and invalid-to-valid update. | Disable, detach/reattach, explicit removal, policy deletion/recreation, shared-workflow cleanup, adoption, finalizer behavior, and no-duplicate recovery. |
+| `SentryCronMonitor` | Interval and crontab/timezone, owner, thresholds, enable/disable, remote drift repair. | Missing/not-ready project, missing owner team, invalid schedule/timezone, and correction. | `Retain` and asynchronous `Delete` passed on both profiles; deletion retained protection through a continuous verified-absence window. |
+| `SentryUptimeMonitor` | Every supported method and assertion type, Secret-backed headers/body, environment, interval/timeout, response capture, thresholds, owner, enable/disable, drift repair. | Missing project/team/Secret/key, unsafe URL, invalid method/body/timeout/assertion, remote deletion, and correction. | `Retain` and `Delete` passed on 26.10.1. A 24.7.1 object reported `SpecIncompatible` and deleted normally without mutation. |
+
+The detailed supported variants and field names are in the
+[capability catalog](capabilities.md), [configuration reference](configuration.md), and validated
+[versioned examples](examples/README.md).
+
+## Modern alert and runtime snapshot
+
+After the final controller build, the retained 26.10.1 acceptance objects reported:
+
+| Observation | Result |
+| --- | --- |
+| Project generation | `64/64` observed, `Ready=True/ProjectVerified` |
+| Project alert status | `34` entries |
+| Policy generation | `3/3` observed, `Ready=True/PolicyValid` |
+| Policy rollout | `RolloutComplete=True`, `1/1` projects ready |
+| Valid Cron Monitor | `Ready=True/MonitorReady` |
+| Valid Uptime Monitor | `Ready=True/MonitorReady` |
+| Deliberate missing Cron project | `Ready=False/ProjectNotFound` |
+| Deliberate missing Uptime Secret | `Ready=False/InputUnavailable` |
+| Active operation journals | `8`, unchanged across an alert update/restore and controller restart |
+| Last 30 minutes of controller logs | `0` “safely blocked”, `0` `CreationOutcomeUnknown`, `0` stack traces, `0` error-level entries |
+
+Three successive controller restarts preserved the accepted remote counts: 23 managed workflows,
+15 metric detectors, 34 ready alert statuses, and no duplicate or orphaned managed object.
+
+## Ambiguous create and definitive failure
+
+A loopback-only one-shot proxy forwarded a real Sentry 26.10.1 project-create request, consumed
+the successful upstream response, and closed the operator's response stream. Counters proved one
+create POST and one dropped response. The project reported
+`ProjectCreationVerificationPending`, verified the same slug, recorded recovery, and reached
+`ProjectVerified` without a second POST.
+
+A separate create used a nonexistent team. Sentry returned a definitive HTTP 404, status reported
+`ProjectTeamNotFoundOrInaccessible` with the readable team and required scopes, and no remote
+project existed. Correcting only `spec.team` made generation `2/2` ready. Both temporary projects
+then completed ordinary `DeleteProject` cleanup with no manual finalizer edit.
+
+## Retain, Standby, and external deletion
+
+- `Retain` deletes the UID binding, owned children, and DSN output, while preserving one
+  credential-free reclaim claim. Recreating the same namespace/name reclaimed the same remote
+  project under the default `unmanagedProjects: Reject` policy on both pinned versions.
+- Active to Standby changed an already protected project to read-only observation. A display-name
+  edit remained unapplied, component conditions became `Unknown/ReadOnly`, and returning the
+  connection to Active applied the edit to the same slug.
+- Deleting a protected project directly in Sentry produced `Ready=False/ExternalDeleted`. The
+  operator did not silently issue a replacement create. Deleting the CR then released its local
+  protection normally even though the remote object was absent.
+
+## Protected state and secrets
+
+The operator no longer creates a Secret per audit event. Mutation attempts are structured logs;
+Kubernetes Secrets are limited to durable records that must survive restart:
+
+- one project binding and manager claim per live protected project;
+- one monitor binding per live protected monitor; and
+- a bounded set of active or uncertain operation journals.
+
+Verified alert journals are pruned after durable binding persistence. Uncertain journals survive
+restart so the operator can verify before retrying. The final accepted count was eight; it stayed
+eight through a live alert update/restore and restart. Secret values were not used as acceptance
+output and must never be copied into an evidence report.
+
+## Automated verification
+
+The release gate is:
+
+```sh
+make test
+make lint
+make verify-helm-lifecycle
+make verify-english
+git diff --check
+```
+
+`make test` includes unit and envtest controller coverage. `make lint` includes Go lint, generated
+artifact checks, Helm lint, and chart rendering. Documentation examples are additionally parsed
+through the public Go types, cross-field/profile validation, generated-CRD server-side dry-run,
+and local Markdown target/anchor checks.
+
+## Explicit external boundaries
+
+The following are deliberately not represented as fully controlled end-to-end outcomes:
+
+- Uptime is unsupported by the `24.7.1` profile and is rejected before mutation.
+- Dynamic detection requires a working Seer deployment. The local 26.10.1 stand proved the exact
+  `DynamicDetectionUnavailable` failure and zero remote mutation, not a successful Seer alert.
+- Slack and PagerDuty delivery, application event/check-in ingestion, user/team creation, and
+  third-party integration installation are Sentry or provider responsibilities. The operator
+  acceptance verifies the saved Sentry destination/action configuration.
+- CODEOWNERS mapping create/update/delete, missing-reference diagnostics, request failure, and
+  recovery were physically proven on both profiles. Successful `fetch-codeowners` against a real
+  GitHub or GitHub Enterprise provider still requires a functioning Sentry source integration and
+  a repository containing CODEOWNERS. The deliberately nonfunctional local provider correctly
+  returned an actionable `ServerError (HTTP 500)` and recovered when import was disabled; the
+  successful lifecycle is covered by the adapter test double, not falsely reported here as live
+  provider evidence.
+
+That final CODEOWNERS provider dependency is the only remaining gap between the completed operator
+acceptance matrix and a literal claim that every external service also completed its own successful
+side effect.

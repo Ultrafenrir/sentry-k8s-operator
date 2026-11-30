@@ -155,6 +155,19 @@ after resolving the naming and ownership decision. A CR in `ExternalDeleted` is 
 finalizer: deletion cleans the local binding and claim without requiring the missing remote object
 to reappear.
 
+## Ambiguous create response and definitive 4xx
+
+These failures have different safe recovery rules:
+
+| Failure | Expected reason | Operator behavior | User action |
+| --- | --- | --- | --- |
+| The create response is lost after Sentry may have accepted the request. | `ProjectCreationVerificationPending` | Read the exact project slug and protected journal before considering another create. Never blindly issue a second POST. | Keep the CR in place and restore connectivity. Inspect the named operation if verification cannot complete. |
+| Sentry definitively rejects the create with a readable 4xx, such as a missing team. | `ProjectTeamNotFoundOrInaccessible` or another operation-specific reason | Close the failed journal and preserve the CR as editable and deletable. | Correct the named field or permission on the same CR. |
+
+The status message names `create-project`, the readable slug or team, and the required correction.
+Neither case requires deleting the CR or manually removing its finalizer. A successful correction
+must advance `status.observedGeneration` and verify exactly one remote project.
+
 ## Monitor failures and recovery
 
 Start from the versioned Cron or Uptime file and change one input at a time:

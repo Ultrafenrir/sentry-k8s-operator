@@ -43,14 +43,17 @@ Project, destination, and alert compatibility claims require repeatable end-to-e
 against the declared Sentry versions. The operator does not ingest events or deliver third-party
 notifications; those are Sentry responsibilities, not additional project components.
 
-The local acceptance workflow covers both pinned alert API families. It verifies the remote
+The local acceptance workflow covers both pinned alert API families. The recorded outcomes and
+explicit external-integration limits are in the
+[acceptance evidence report](acceptance-report.md); the reproducible checklist is the
+[acceptance runbook](acceptance-runbook.md). Acceptance verifies the remote
 project and alert objects through Sentry's API and UI, controller restart reconciliation without
 CR changes, credential and Sentry outages, shared DSN Secret preservation, and `Retain` versus
 `DeleteProject` lifecycle behavior. Legacy acceptance includes issue, static metric, change metric,
 and project-local metric rules; a ready Kubernetes condition alone is not considered sufficient
 evidence. The modern acceptance covers every managed project component and all five CRDs, including
 create, update, disable, delete, Retain/no-adoption behavior, browser inspection, and repeated
-operator restarts. The exact release checklist is `docs/acceptance-runbook.md`.
+operator restarts.
 
 Sentry's automatically created Error Monitor is outside operator ownership. It is observed in
 physical acceptance but is not disabled, modified, or deleted by `SentryProject` or

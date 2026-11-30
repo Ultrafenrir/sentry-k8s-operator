@@ -26,6 +26,7 @@ tests against the named Sentry and Kubernetes versions.
 | Understand status, reasons, finalizers, and protected state | [Status and troubleshooting](docs/configuration.md#status-and-troubleshooting) |
 | Upgrade from an earlier alpha chart | [Upgrade and rollback policy](docs/upgrades.md) |
 | Reproduce the acceptance evidence | [Physical acceptance runbook](docs/acceptance-runbook.md) |
+| Review the recorded acceptance results and limits | [Acceptance evidence report](docs/acceptance-report.md) |
 
 ## Acceptance-tested targets
 
@@ -40,9 +41,10 @@ retention and deletion, drift verification, and two-replica controller restarts.
 | Self-hosted 24.7.1 | Tested with the version-pinned legacy profile, including project configuration, legacy alerts, Client Keys/DSN, access, Cron, adoption, restart recovery, and lifecycle cleanup. Uptime is rejected before mutation because this profile does not support the modern Uptime API. |
 
 These are tested compatibility targets, not a claim that every Sentry release is supported. See
-the [current project status](docs/project-status.md) and
-[acceptance runbook](docs/acceptance-runbook.md) for known limitations and the exact release
-checklist.
+the [acceptance evidence report](docs/acceptance-report.md),
+[current project status](docs/project-status.md), and
+[acceptance runbook](docs/acceptance-runbook.md) for observed results, known limitations, and the
+exact release checklist.
 
 ## What it manages
 

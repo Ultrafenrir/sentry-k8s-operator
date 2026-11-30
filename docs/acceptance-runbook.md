@@ -2,7 +2,8 @@
 
 Physical acceptance is a release gate, not a replacement for `make test`. Run it against the
 pinned Sentry 24.7.1 and 26.10.1 installations. Keep only the 26.10.1 stand running after a
-successful final run.
+successful final run. Record the observed results and external limitations using the structure in
+the [acceptance evidence report](acceptance-report.md).
 
 Never copy the generated API token, a DSN, request credentials, or protected controller state
 into a manifest, terminal transcript, screenshot, or Git. Local input manifests belong under the

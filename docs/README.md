@@ -16,6 +16,7 @@ evidence so that an example is not mistaken for the entire supported API.
 | Add Cron or Uptime monitoring | [Monitor examples](examples/README.md#monitor-resources) | [Monitor failure recipes](examples/scenarios.md#monitor-failures-and-recovery) |
 | Diagnose a resource that is not ready | [Status and troubleshooting](configuration.md#status-and-troubleshooting) | [Diagnostic commands](examples/scenarios.md#diagnose-any-failed-object) |
 | Plan an upgrade | [Upgrade and rollback policy](upgrades.md) | [Current project status](project-status.md) |
+| Review recorded release evidence | [Acceptance evidence report](acceptance-report.md) | [Current project status](project-status.md) |
 | Reproduce release evidence | [Physical acceptance runbook](acceptance-runbook.md) | [Development runbook](development-runbook.md) |
 
 ## Public objects and examples
