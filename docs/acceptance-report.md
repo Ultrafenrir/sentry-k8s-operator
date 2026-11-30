@@ -1,6 +1,6 @@
 # Acceptance evidence report
 
-This report records the acceptance evidence for the source at commit `50b8b32` and the public
+This report records the acceptance evidence for the source at commit `8964bcb` and the public
 `v1alpha1` API on 2026-11-30. It complements the reproducible
 [acceptance runbook](acceptance-runbook.md); it is not a promise that an unlisted Sentry or
 Kubernetes version behaves identically.
