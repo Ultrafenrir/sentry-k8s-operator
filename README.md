@@ -177,6 +177,7 @@ is safe to copy unchanged into another organization.
 | Team access, issue ownership, symbol sources, and code mappings | [Project](docs/examples/sentry-24.7.1/project.yaml) | [Project](docs/examples/sentry-26.10.1/project.yaml) |
 | CODEOWNERS import, update, disable, re-enable, and cleanup | Supported by the same code-mapping schema | [Focused lifecycle recipe](docs/examples/scenarios.md#codeowners-import-update-disable-and-cleanup) |
 | Reusable issue and metric alerts | [Legacy policy](docs/examples/sentry-24.7.1/alert-policy.yaml) | [Modern policy](docs/examples/sentry-26.10.1/alert-policy.yaml) |
+| Dynamic metric detection with Seer | Unsupported | [SaaS/Seer-enabled lifecycle recipe](docs/examples/scenarios.md#dynamic-detection-on-a-seer-enabled-target) |
 | Project-local alert composition | Same schema as a policy | [Project-local log alert](docs/examples/sentry-26.10.1/project.yaml) |
 | Slack, PagerDuty, email, and GitHub issue actions | [Email, Slack, and PagerDuty](docs/examples/sentry-24.7.1/alert-policy.yaml) | [Email, Slack, PagerDuty, and GitHub](docs/examples/sentry-26.10.1/alert-policy.yaml) |
 | Interval and crontab Cron Monitors | [Interval](docs/examples/sentry-24.7.1/cron-monitor.yaml) | [Crontab and timezone](docs/examples/sentry-26.10.1/cron-monitor.yaml) |

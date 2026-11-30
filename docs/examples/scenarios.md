@@ -243,6 +243,51 @@ reported on `CodeMappingsReady` and the top-level `Ready` condition without trap
 the connection catalog, provider access, or repository file on the same resources. Setting
 `importCodeowners: false` is the explicit way to keep the mapping while disabling import.
 
+## Dynamic detection on a Seer-enabled target
+
+Dynamic detection uses the modern `26.10.1` API profile but additionally requires a real Seer
+backend. Sentry SaaS supplies Seer; Sentry's official self-hosted distribution does not. Start with
+a project that is already `Ready=True/ProjectVerified` on the Seer-enabled connection and add a
+project-local alert:
+
+```yaml
+spec:
+  alerts:
+    dynamic-error-volume:
+      enabled: true
+      description: Dynamic error volume
+      ownerTeam: payments
+      metric:
+        preset: error-count
+        intervalMinutes: 5
+        detection:
+          dynamic:
+            responsiveness: medium
+            direction: both
+      actions:
+        - status: high
+          email:
+            target: team
+            team: payments
+```
+
+A positive result requires more than a successful capability probe:
+
+1. `AlertsReady=True/AlertsReady` and `Ready=True/ProjectVerified` observe the current generation.
+2. The named alert reports `state: Ready` and `reason: AlertReady`.
+3. Sentry's detector read API and UI show `detectionType: dynamic` plus a non-null anomaly
+   condition group with the requested responsiveness and direction.
+4. Change responsiveness to `high`, verify the same detector is updated, disable and re-enable the
+   alert, then remove it and verify that neither its detector nor its workflow remains.
+5. Restart the operator between update and removal and require the same protected remote identity
+   with no duplicate detector or workflow.
+
+On official self-hosted Sentry, the expected result is
+`Ready=False/DynamicDetectionUnavailable` before a normal mutation. Do not replace Seer with a
+stub that only returns models: Sentry can pass that probe and still fail after creating a partial
+detector without an anomaly condition group. The operator rejects and cleans that invalid state,
+but it is not positive dynamic acceptance.
+
 ## Explicitly remove owned children
 
 An omitted child map is unmanaged. An explicit empty map removes only children protected as owned

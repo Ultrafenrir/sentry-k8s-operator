@@ -72,6 +72,10 @@ aggregation, and detection combination. The [alert capability tables](../capabil
 and [field reference](../configuration.md#sentryalertpolicy) enumerate the complete supported
 surface and version restrictions.
 
+The focused [dynamic detection recipe](scenarios.md#dynamic-detection-on-a-seer-enabled-target)
+is intentionally separate from the self-hosted 26.10.1 policy. It is for Sentry SaaS or another
+target with a real Seer backend and includes the required positive lifecycle checks.
+
 ### `SentryProject`
 
 Both project files cover identity, `Retain`, additional team access, behavior, inbound filters,
