@@ -37,6 +37,21 @@ type SecretInputs struct {
 	InsecureSkipTLSVerify bool
 }
 
+// SecretInputError identifies only the configured reference that failed. It never contains
+// Secret data and is safe to translate into an actionable status message.
+type SecretInputError struct {
+	Input string
+	Name  string
+	Key   string
+	cause error
+}
+
+func (e *SecretInputError) Error() string {
+	return fmt.Sprintf("%s Secret %q key %q is unavailable or invalid", e.Input, e.Name, e.Key)
+}
+
+func (e *SecretInputError) Unwrap() error { return e.cause }
+
 // LoadSecretInputs reads all currently configured refs from the fixed operator namespace.
 func LoadSecretInputs(ctx context.Context, reader client.Reader, namespace string, spec sentryv1alpha1.SentryConnectionSpec) (SecretInputs, error) {
 	if namespace == "" {
@@ -49,11 +64,13 @@ func LoadSecretInputs(ctx context.Context, reader client.Reader, namespace strin
 	}
 	var err error
 	if inputs.Token, err = loadSecretKey(ctx, reader, namespace, spec.Credentials.TokenSecretRef); err != nil {
-		return SecretInputs{}, err
+		ref := spec.Credentials.TokenSecretRef
+		return SecretInputs{}, &SecretInputError{Input: "token", Name: ref.Name, Key: ref.Key, cause: err}
 	}
 	if spec.Credentials.CABundleSecretRef != nil {
 		if inputs.CABundle, err = loadSecretKey(ctx, reader, namespace, *spec.Credentials.CABundleSecretRef); err != nil {
-			return SecretInputs{}, err
+			ref := *spec.Credentials.CABundleSecretRef
+			return SecretInputs{}, &SecretInputError{Input: "CA bundle", Name: ref.Name, Key: ref.Key, cause: err}
 		}
 	}
 	return inputs, nil

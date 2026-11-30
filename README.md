@@ -34,7 +34,7 @@ release checklist.
 - `SentryConnection` selects one Sentry organization, credentials, compatibility profile,
   integration catalogs, adoption policy, and optional multi-operator fencing.
 - `SentryProject` ensures a project exists, then manages selected settings, team access, Client
-  Keys, public DSN publication, ownership rules, code mappings, symbol sources, and project-local
+  Keys, public DSN publication, security token/header and TLS verification, ownership rules, code mappings, symbol sources, and project-local
   alerts.
 - `SentryAlertPolicy` defines reusable typed alerts that projects consume without exposing raw
   Sentry queries or provider payloads.
@@ -78,6 +78,11 @@ spec:
 optional create-time SDK hint but is included in the quickstart so newly created projects have
 useful onboarding metadata. `displayName` is optional and defaults to the project slug.
 
+With `lifecycle.onDelete: Retain`, deleting this CR removes operator-owned children and outputs but
+keeps the Sentry project plus a minimal protected reclaim reservation. Recreating the same
+namespace/name resumes management of the same remote project even with the default
+`projectManagement.unmanagedProjects: Reject`; a different resource cannot consume the reservation.
+
 Sentry creates one default Client Key for a new project. When it is the only active key, the
 operator creates the namespace-local `sentry-dsn` Secret when needed and publishes the public DSN
 under the key `checkout`. Advanced users can declare operator-owned Client Keys for independent
@@ -106,6 +111,7 @@ Do not look for or attempt to add an `alerts:write` checkbox that is not present
 | UI permission | Connection probe only | Recommended management | Full lifecycle |
 | --- | --- | --- | --- |
 | Organization | Read | Read & Write | Read & Write |
+| Integrations | No Access | No Access | Delete / Admin |
 | Project | No Access | Read & Write | Admin |
 | Team | No Access | Read | Read |
 | Member | No Access | No Access | No Access |
@@ -116,8 +122,15 @@ Use **Recommended management** for `SentryProject`, `SentryAlertPolicy`, `Sentry
 `SentryUptimeMonitor` with `spec.lifecycle.onDelete: Retain`. It can create and update managed
 objects but cannot delete a Sentry project. Use **Full lifecycle** only when at least one project
 uses `spec.lifecycle.onDelete: DeleteProject`; Sentry requires project admin permission to delete a
-project. The operator does not require member, event, or release access for its documented
-resource model.
+project. Full lifecycle also needs the dedicated **Integrations Delete/Admin** permission because
+Sentry's public code-mapping DELETE endpoint accepts `org:integrations` (or the broader
+`org:admin`) even when the token already has Project Admin. If the Internal Integration form does
+not show a separate **Integrations** row, select **Organization Admin** for the Full lifecycle
+profile; that legacy UI is the only way it exposes `org:integrations`. Do not enable Admin on every
+row. The exact least-privilege scope set used by acceptance is `org:read`, `org:write`,
+`org:integrations`, `team:read`, `project:read`, `project:write`, and `project:admin`.
+
+The operator does not require member, event, or release access for its documented resource model.
 
 **Connection probe only** can verify `SentryConnection`, but all mutating resources will fail with
 permission-denied status. It is a diagnostic profile, not a usable installation profile.
@@ -146,7 +159,7 @@ sentryConnection:
         name: sentry-api-token
         key: token
     compatibility:
-      alerts: modern-26.10.1
+      alerts: 26.10.1
     projectManagement:
       unmanagedProjects: Reject
 

@@ -17,12 +17,24 @@ limitations under the License.
 package controller
 
 import (
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 )
+
+const conditionEventDedupeWindow = 10 * time.Second
+
+var recentConditionEvents = struct {
+	sync.Mutex
+	values map[string]time.Time
+}{values: map[string]time.Time{}}
 
 // emitConditionChanges publishes only fixed, already-redacted condition transitions.
 // Raw errors and external responses never cross this boundary, and an unchanged periodic
@@ -40,6 +52,7 @@ func emitConditionChangesObserved(recorder events.EventRecorder, observer *Metri
 			observer.ObserveProjectSynchronization(accessor.GetNamespace()+"/"+accessor.GetName(), after)
 		}
 	}
+	planned := map[string]metav1.Condition{}
 	for _, condition := range after {
 		previous := meta.FindStatusCondition(before, condition.Type)
 		if previous != nil && previous.Status == condition.Status && previous.Reason == condition.Reason && previous.Message == condition.Message {
@@ -51,12 +64,55 @@ func emitConditionChangesObserved(recorder events.EventRecorder, observer *Metri
 		if recorder == nil || suppressConditionEvent(condition) {
 			continue
 		}
+		// ProjectReady may deliberately remain True while overall Ready becomes False
+		// for an invalid requested update. Both conditions then carry the same actionable
+		// reason and message; publish that transition once rather than twice.
+		eventKey := condition.Reason + "\x00" + condition.Message
+		previouslyPlanned, duplicate := planned[eventKey]
+		if !duplicate || previouslyPlanned.Status != metav1.ConditionFalse && condition.Status == metav1.ConditionFalse {
+			planned[eventKey] = condition
+		}
+	}
+	keys := make([]string, 0, len(planned))
+	for key := range planned {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		condition := planned[key]
+		if !claimConditionEvent(object, condition, time.Now()) {
+			continue
+		}
 		eventType := corev1.EventTypeNormal
 		if condition.Status == metav1.ConditionFalse {
 			eventType = corev1.EventTypeWarning
 		}
 		recorder.Eventf(object, nil, eventType, condition.Reason, "ConditionChanged", "%s", condition.Message)
 	}
+}
+
+// claimConditionEvent closes the small race where two independent watch sources
+// enqueue the same object generation before the first status patch reaches the
+// informer cache. Kubernetes Event aggregation would otherwise expose one
+// transition with count=2 even though only one user-visible state change occurred.
+func claimConditionEvent(object runtime.Object, condition metav1.Condition, now time.Time) bool {
+	accessor, err := meta.Accessor(object)
+	if err != nil {
+		return true
+	}
+	key := string(accessor.GetUID()) + "\x00" + strconv.FormatInt(accessor.GetGeneration(), 10) + "\x00" + condition.Reason + "\x00" + condition.Message
+	recentConditionEvents.Lock()
+	defer recentConditionEvents.Unlock()
+	for existing, claimedAt := range recentConditionEvents.values {
+		if now.Sub(claimedAt) > conditionEventDedupeWindow {
+			delete(recentConditionEvents.values, existing)
+		}
+	}
+	if claimedAt, found := recentConditionEvents.values[key]; found && now.Sub(claimedAt) <= conditionEventDedupeWindow {
+		return false
+	}
+	recentConditionEvents.values[key] = now
+	return true
 }
 
 // OwnershipReady/NotConfigured is useful bounded status, but emitting it as an

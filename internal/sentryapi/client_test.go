@@ -152,6 +152,11 @@ func TestClientRequiresExplicitInsecureTransportOptions(t *testing.T) {
 	strictClient := mustClient(t, Config{BaseURL: tlsServer.URL})
 	if _, err := strictClient.DoJSON(context.Background(), Request{Method: http.MethodGet, Path: "/", Operation: "strict-probe"}, &struct{}{}); !IsKind(err, ErrorTransport) {
 		t.Fatalf("strict TLS error = %v, want TransportError", err)
+	} else {
+		var apiErr *APIError
+		if !AsAPIError(err, &apiErr) || apiErr.TransportCause != TransportCauseTLSCertificate {
+			t.Fatalf("strict TLS cause = %#v, want %q", apiErr, TransportCauseTLSCertificate)
+		}
 	}
 	insecureClient := mustClient(t, Config{BaseURL: tlsServer.URL, InsecureSkipTLSVerify: true})
 	if _, err := insecureClient.DoJSON(context.Background(), Request{Method: http.MethodGet, Path: "/", Operation: "skip-verify-probe"}, &struct{}{}); err != nil {

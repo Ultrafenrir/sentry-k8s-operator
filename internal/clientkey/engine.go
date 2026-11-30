@@ -116,6 +116,10 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 			result.Statuses[key] = errorStatus(current.RotationRevision, err)
 			continue
 		}
+		if err := e.pruneCreateJournals(ctx, input, key); err != nil {
+			result.Statuses[key] = errorStatus(current.RotationRevision, err)
+			continue
+		}
 		delete(result.Bindings, key)
 		result.Statuses[key] = Status{State: StateDeleted, Reason: "ClientKeyDeleted", RotationRevision: current.RotationRevision}
 	}
@@ -136,6 +140,14 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 			next, remote, err = e.reconcileOne(ctx, input, key, desired, current)
 		}
 		if err != nil {
+			result.Statuses[key] = errorStatus(desired.RotationRevision, err)
+			continue
+		}
+		keep := []string{createOperationKey(input, key, next.RotationRevision)}
+		if next.ReplacementRevision != 0 {
+			keep = append(keep, createOperationKey(input, key, next.ReplacementRevision))
+		}
+		if err := e.pruneCreateJournals(ctx, input, key, keep...); err != nil {
 			result.Statuses[key] = errorStatus(desired.RotationRevision, err)
 			continue
 		}
@@ -200,6 +212,9 @@ func (e *Engine) reconcileRotation(ctx context.Context, input Input, key string,
 		return next, replacement, nil
 	}
 	if err := e.deleteExact(ctx, input, key, current.ExternalIdentity, current.RemoteName, current.RotationRevision); err != nil {
+		return next, replacement, err
+	}
+	if err := e.deleteCreateJournal(ctx, input, key, current.RotationRevision); err != nil {
 		return next, replacement, err
 	}
 	return newBinding(replacement, desired), replacement, nil
@@ -286,8 +301,30 @@ func (e *Engine) deleteBinding(ctx context.Context, input Input, key string, cur
 		if err := e.deleteExact(ctx, input, key, current.ReplacementIdentity, current.ReplacementRemoteName, current.ReplacementRevision); err != nil {
 			return err
 		}
+		if err := e.deleteCreateJournal(ctx, input, key, current.ReplacementRevision); err != nil {
+			return err
+		}
 	}
-	return e.deleteExact(ctx, input, key, current.ExternalIdentity, current.RemoteName, current.RotationRevision)
+	if err := e.deleteExact(ctx, input, key, current.ExternalIdentity, current.RemoteName, current.RotationRevision); err != nil {
+		return err
+	}
+	return e.deleteCreateJournal(ctx, input, key, current.RotationRevision)
+}
+
+func (e *Engine) deleteCreateJournal(ctx context.Context, input Input, key string, revision int64) error {
+	cleaner, ok := e.Journal.(sentryapi.OperationJournalCleaner)
+	if !ok {
+		return nil
+	}
+	return cleaner.DeleteOperation(ctx, createOperationKey(input, key, revision))
+}
+
+func (e *Engine) pruneCreateJournals(ctx context.Context, input Input, key string, keep ...string) error {
+	pruner, ok := e.Journal.(sentryapi.OperationJournalPruner)
+	if !ok {
+		return nil
+	}
+	return pruner.PruneVerifiedOperations(ctx, createOperationPrefix(input, key), keep)
 }
 
 func (e *Engine) deleteExact(ctx context.Context, input Input, key, identity, name string, revision int64) error {
@@ -321,7 +358,7 @@ func (e *Engine) deleteExact(ctx context.Context, input Input, key, identity, na
 }
 
 func (e *Engine) runCreate(ctx context.Context, input Input, key, name string, desired Desired, apply func(context.Context) error, verify func(context.Context) (bool, error)) error {
-	operationKey := "client-keys:create:" + input.Organization + ":" + input.ProjectSlug + ":" + key + ":" + strconv.FormatInt(desired.RotationRevision, 10)
+	operationKey := createOperationKey(input, key, desired.RotationRevision)
 	hash := operationHash(desired, name)
 	current, found, err := e.Journal.Load(ctx, operationKey)
 	if err != nil {
@@ -374,6 +411,14 @@ func (e *Engine) runCreate(ctx context.Context, input Input, key, name string, d
 		return err
 	}
 	return e.submitCreate(ctx, input, planned, apply, verify)
+}
+
+func createOperationKey(input Input, key string, revision int64) string {
+	return createOperationPrefix(input, key) + strconv.FormatInt(revision, 10)
+}
+
+func createOperationPrefix(input Input, key string) string {
+	return "client-keys:create:" + input.Organization + ":" + input.ProjectSlug + ":" + key + ":"
 }
 
 func (e *Engine) submitCreate(ctx context.Context, input Input, planned sentryapi.Operation, apply func(context.Context) error, verify func(context.Context) (bool, error)) error {

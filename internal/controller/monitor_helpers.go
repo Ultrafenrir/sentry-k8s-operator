@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -29,6 +30,8 @@ import (
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/audit"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitor"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
@@ -47,6 +50,19 @@ var (
 	errMonitorConnectionRuntimeInitializing = errors.New("referenced connection runtime is initializing")
 	errMonitorProtectedStateMismatch        = errors.New("protected project binding does not match connection")
 )
+
+const monitorDeletionStabilityWindow = 30 * time.Second
+
+type monitorOwnerTeamNotFoundError struct{ Team string }
+
+func (e *monitorOwnerTeamNotFoundError) Error() string { return "monitor owner team was not found" }
+
+type monitorSecretInputError struct {
+	Input string
+	Key   string
+}
+
+func (e *monitorSecretInputError) Error() string { return "monitor Secret input is unavailable" }
 
 func recordMonitorAudit(ctx context.Context, sink audit.Sink, action audit.Action, local string, generation int64) error {
 	if sink == nil {
@@ -120,6 +136,32 @@ func monitorDeletionPending(identity, expectedIdentity, status string) bool {
 	return identity == expectedIdentity && status == "pending_deletion"
 }
 
+func cronDeletionEvidence(items []monitor.CronRemote, expectedIdentity, expectedName string) (bool, error) {
+	for _, item := range items {
+		if item.Identity != expectedIdentity {
+			continue
+		}
+		if item.Slug != expectedName {
+			return false, monitorstate.ErrInvalid
+		}
+		return monitorDeletionPending(item.Identity, expectedIdentity, item.Status), nil
+	}
+	return true, nil
+}
+
+func uptimeDeletionEvidence(items []monitor.UptimeRemote, expectedIdentity, expectedName string) (bool, error) {
+	for _, item := range items {
+		if item.Identity != expectedIdentity {
+			continue
+		}
+		if item.Name != expectedName {
+			return false, monitorstate.ErrInvalid
+		}
+		return monitorDeletionPending(item.Identity, expectedIdentity, item.Status), nil
+	}
+	return true, nil
+}
+
 func monitorReason(err error) string {
 	if err == nil {
 		return "MonitorReady"
@@ -129,6 +171,14 @@ func monitorReason(err error) string {
 	}
 	if errors.Is(err, binding.ErrNotFound) {
 		return "ProjectNotReady"
+	}
+	var ownerErr *monitorOwnerTeamNotFoundError
+	if errors.As(err, &ownerErr) {
+		return "OwnerTeamNotFound"
+	}
+	var inputErr *monitorSecretInputError
+	if errors.As(err, &inputErr) {
+		return "InputUnavailable"
 	}
 	switch {
 	case errors.Is(err, errMonitorProjectDeleting):
@@ -158,6 +208,39 @@ func monitorReason(err error) string {
 		}
 	}
 	return "ReconciliationFailed"
+}
+
+func monitorOperationFailureMessage(err error, subject string) string {
+	var ownerErr *monitorOwnerTeamNotFoundError
+	if errors.As(err, &ownerErr) {
+		return fmt.Sprintf("Sentry team %q configured in spec.ownerTeam was not found or is inaccessible. Verify the team slug and Team Read permission.", ownerErr.Team)
+	}
+	var inputErr *monitorSecretInputError
+	if errors.As(err, &inputErr) {
+		return fmt.Sprintf("%s %s requires non-empty key %q in Secret %q in the monitor namespace.", subject, inputErr.Input, inputErr.Key, "sentry-uptime-inputs")
+	}
+	var apiErr *sentryapi.APIError
+	if sentryapi.AsAPIError(err, &apiErr) {
+		switch apiErr.Kind {
+		case sentryapi.ErrorUnauthorized:
+			return subject + " was rejected with HTTP 401. Verify the Sentry token and required scopes on the referenced connection."
+		case sentryapi.ErrorPermissionDenied:
+			return subject + " was rejected with HTTP 403. Verify Project Read & Write and Team Read permissions."
+		case sentryapi.ErrorNotFound:
+			return subject + " or one of its referenced Sentry objects was not found. Verify the project, team, and protected remote identity."
+		case sentryapi.ErrorInvalid:
+			return subject + " was rejected by Sentry as invalid. Inspect the operator error log for the operation and HTTP status."
+		case sentryapi.ErrorConflict:
+			return subject + " conflicts with an existing Sentry object. Verify its protected identity and readable name."
+		case sentryapi.ErrorRateLimited:
+			return subject + " was rate limited by Sentry. Retry after the server-provided delay."
+		case sentryapi.ErrorTimeout:
+			return subject + " request to Sentry timed out. Verify Sentry health and network latency."
+		case sentryapi.ErrorTransport:
+			return subject + " could not reach Sentry. Verify DNS, routing, TLS, and the connection URL."
+		}
+	}
+	return subject + " could not be verified after the requested operation. Inspect the operator error log for the exact operation and correct the referenced value before retrying."
 }
 
 func monitorProjectFailureMessage(err error) string {

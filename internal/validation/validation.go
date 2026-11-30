@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -321,7 +322,8 @@ func AlertPolicy(spec sentryv1alpha1.SentryAlertPolicySpec) error {
 func validateDSN(spec sentryv1alpha1.SentryProjectSpec) error {
 	publishers := 0
 	if spec.ClientKeys != nil {
-		for name, key := range *spec.ClientKeys {
+		for _, name := range sortedMapKeys(*spec.ClientKeys) {
+			key := (*spec.ClientKeys)[name]
 			if !key.PublishDSN {
 				continue
 			}
@@ -481,7 +483,8 @@ func validateProjectTeams(spec sentryv1alpha1.SentryProjectSpec) error {
 		}
 	}
 	if spec.Alerts != nil {
-		for name, alert := range *spec.Alerts {
+		for _, name := range sortedMapKeys(*spec.Alerts) {
+			alert := (*spec.Alerts)[name]
 			if alert.OwnerTeam != "" && !attached[alert.OwnerTeam] {
 				return invalid("spec.alerts."+name+".ownerTeam", "must be primary or declared in grantAccess")
 			}
@@ -499,7 +502,8 @@ func validateAlerts(alerts *map[string]sentryv1alpha1.AlertSpec) error {
 	if alerts == nil {
 		return nil
 	}
-	for name, alert := range *alerts {
+	for _, name := range sortedMapKeys(*alerts) {
+		alert := (*alerts)[name]
 		if !dnsLabelPattern.MatchString(name) {
 			return invalid("spec.alerts", "keys must be lowercase DNS labels")
 		}
@@ -546,6 +550,9 @@ func validateAlerts(alerts *map[string]sentryv1alpha1.AlertSpec) error {
 				}
 				if filter.Type == sentryv1alpha1.IssueFilterType("assignment") && filter.Value != "unassigned" {
 					return invalid(fmt.Sprintf("spec.alerts.%s.issue.filters[%d].value", name, index), "only unassigned is currently supported")
+				}
+				if err := validateIssueFilter(filter); err != nil {
+					return invalid(fmt.Sprintf("spec.alerts.%s.issue.filters[%d].%s", name, index, err.field), err.message)
 				}
 			}
 		}
@@ -615,6 +622,77 @@ func validateAlerts(alerts *map[string]sentryv1alpha1.AlertSpec) error {
 	return nil
 }
 
+type fieldValidationError struct {
+	field   string
+	message string
+}
+
+func validateIssueFilter(filter sentryv1alpha1.IssueFilter) *fieldValidationError {
+	operator := string(filter.Operator)
+	value := filter.Value
+	switch filter.Type {
+	case sentryv1alpha1.IssueFilterType("age"):
+		if operator != "gt" && operator != "gte" && operator != "lt" && operator != "lte" {
+			return &fieldValidationError{field: "operator", message: "must be gt, gte, lt, or lte for an age filter"}
+		}
+		if parsed, err := strconv.Atoi(value); err != nil || parsed < 1 {
+			return &fieldValidationError{field: "value", message: "must be a positive number of minutes for an age filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("assignment"):
+		if operator != "eq" {
+			return &fieldValidationError{field: "operator", message: "must be eq for an assignment filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("category"):
+		if operator != "eq" {
+			return &fieldValidationError{field: "operator", message: "must be eq for a category filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("frequency"):
+		if operator != "gte" {
+			return &fieldValidationError{field: "operator", message: "must be gte for a frequency filter"}
+		}
+		if parsed, err := strconv.Atoi(value); err != nil || parsed < 1 {
+			return &fieldValidationError{field: "value", message: "must be a positive occurrence count for a frequency filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("priority"):
+		if operator != "gte" {
+			return &fieldValidationError{field: "operator", message: "must be gte for a priority filter"}
+		}
+		if value != "high" && value != "medium" && value != "low" {
+			return &fieldValidationError{field: "value", message: "must be high, medium, or low for a priority filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("type"):
+		if operator != "eq" {
+			return &fieldValidationError{field: "operator", message: "must be eq for an issue-type filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("event-attribute"), sentryv1alpha1.IssueFilterType("tag"):
+		if operator != "eq" && operator != "neq" && operator != "contains" {
+			return &fieldValidationError{field: "operator", message: "must be eq, neq, or contains for a text filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("latest-release"):
+		if operator != "eq" {
+			return &fieldValidationError{field: "operator", message: "must be eq for a latest-release filter"}
+		}
+		if value != "true" {
+			return &fieldValidationError{field: "value", message: "must be true for a latest-release filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("release-age"):
+		if operator != "gt" && operator != "gte" && operator != "lt" && operator != "lte" {
+			return &fieldValidationError{field: "operator", message: "must be gt, gte, lt, or lte for a release-age filter"}
+		}
+		if value != "oldest" && value != "newest" {
+			return &fieldValidationError{field: "value", message: "must be oldest or newest for a release-age filter"}
+		}
+	case sentryv1alpha1.IssueFilterType("level"):
+		if operator != "eq" && operator != "gte" && operator != "lte" {
+			return &fieldValidationError{field: "operator", message: "must be eq, gte, or lte for a level filter"}
+		}
+		if value != "fatal" && value != "error" && value != "warning" && value != "info" && value != "debug" && value != "sample" {
+			return &fieldValidationError{field: "value", message: "must be fatal, error, warning, info, debug, or sample for a level filter"}
+		}
+	}
+	return nil
+}
+
 func float64Pointer(value *int64) *float64 {
 	if value == nil {
 		return nil
@@ -657,62 +735,121 @@ func validateChangeThresholds(high float64, medium, resolve *float64) error {
 
 // ProjectCompatibility rejects version-specific fields before adapters or Sentry I/O.
 func ProjectCompatibility(spec sentryv1alpha1.SentryProjectSpec, profile sentryv1alpha1.AlertCompatibilityProfile) error {
-	modern := profile == sentryv1alpha1.AlertCompatibilityModern26
+	modern := profile == sentryv1alpha1.AlertCompatibilitySentry26
 	if spec.Settings != nil {
 		if filters := spec.Settings.Filters; !modern && filters != nil && (filters.LogMessages != nil || filters.ApplicationMetrics != nil) {
-			return invalid("spec.settings.filters", "log and application-metric filters require modern-26.10.1")
+			return invalid("spec.settings.filters", "log and application-metric filters require 26.10.1")
 		}
 		if pii := spec.Settings.PII; !modern && pii != nil && pii.AdvancedRules != nil {
 			for index, rule := range *pii.AdvancedRules {
 				if rule.Dataset != "" && rule.Dataset != sentryv1alpha1.AdvancedPIIDataset("events") {
-					return invalid(fmt.Sprintf("spec.settings.pii.advancedRules[%d].dataset", index), "requires modern-26.10.1")
+					return invalid(fmt.Sprintf("spec.settings.pii.advancedRules[%d].dataset", index), "requires 26.10.1")
 				}
 			}
 		}
 		if !modern && spec.Settings.Behavior != nil && spec.Settings.Behavior.ReleaseAutoCreation != nil {
-			return invalid("spec.settings.behavior.releaseAutoCreation", "requires modern-26.10.1")
+			return invalid("spec.settings.behavior.releaseAutoCreation", "requires 26.10.1")
 		}
 	}
 	if !modern && spec.ClientKeys != nil {
-		for name, key := range *spec.ClientKeys {
+		for _, name := range sortedMapKeys(*spec.ClientKeys) {
+			key := (*spec.ClientKeys)[name]
 			if key.Loader != nil && (key.Loader.LogsAndMetrics != nil || key.Loader.UserFeedback != nil || key.Loader.Debug != nil) {
-				return invalid("spec.clientKeys."+name+".loader", "logs, metrics, feedback, and debug switches require modern-26.10.1")
+				return invalid("spec.clientKeys."+name+".loader", "logs, metrics, feedback, and debug switches require 26.10.1")
 			}
 		}
 	}
 	if spec.Alerts != nil {
-		for name, alert := range *spec.Alerts {
+		for _, name := range sortedMapKeys(*spec.Alerts) {
+			alert := (*spec.Alerts)[name]
+			if alert.Metric != nil && (alert.Metric.Preset == sentryv1alpha1.MetricPreset("crash-free-sessions") || alert.Metric.Preset == sentryv1alpha1.MetricPreset("crash-free-users")) && !crashFreeIntervalSupported(alert.Metric.IntervalMinutes) {
+				return invalid("spec.alerts."+name+".metric.intervalMinutes", "must be one of 30, 60, 120, 240, 720, or 1440 for crash-free alerts")
+			}
+			if !modern && alert.Enabled != nil && !*alert.Enabled {
+				return invalid("spec.alerts."+name+".enabled", "false requires 26.10.1 because the 24.7.1 alert APIs do not expose a reversible disable operation")
+			}
 			if !modern && alert.Issue != nil {
+				if !legacyIssueThrottleSupported(alert.ThrottleMinutes) {
+					return invalid("spec.alerts."+name+".throttleMinutes", "must be one of 5, 10, 30, 60, 180, 720, 1440, 10080, or 43200 for 24.7.1 issue alerts")
+				}
 				for index, trigger := range alert.Issue.Triggers {
-					if trigger.Type == sentryv1alpha1.IssueTriggerType("resolved") {
-						return invalid(fmt.Sprintf("spec.alerts.%s.issue.triggers[%d]", name, index), "requires modern-26.10.1")
+					if trigger.Type == sentryv1alpha1.IssueTriggerType("resolved") || trigger.Type == sentryv1alpha1.IssueTriggerType("escalation") {
+						return invalid(fmt.Sprintf("spec.alerts.%s.issue.triggers[%d]", name, index), "requires 26.10.1")
+					}
+					if trigger.WindowMinutes != nil && !legacyIssueTriggerWindowSupported(trigger.Type, *trigger.WindowMinutes) {
+						return invalid(fmt.Sprintf("spec.alerts.%s.issue.triggers[%d].windowMinutes", name, index), legacyIssueTriggerWindowMessage(trigger.Type))
 					}
 				}
 				for index, filter := range alert.Issue.Filters {
 					if filter.Type == sentryv1alpha1.IssueFilterType("priority") || filter.Type == sentryv1alpha1.IssueFilterType("type") || filter.Type == sentryv1alpha1.IssueFilterType("release-age") {
-						return invalid(fmt.Sprintf("spec.alerts.%s.issue.filters[%d]", name, index), "requires modern-26.10.1")
+						return invalid(fmt.Sprintf("spec.alerts.%s.issue.filters[%d]", name, index), "requires 26.10.1")
 					}
 				}
 			}
-			if !modern && alert.Metric != nil && (alert.Metric.Detection.Dynamic != nil || alert.Metric.Preset == sentryv1alpha1.MetricPreset("logs") || alert.Metric.Preset == sentryv1alpha1.MetricPreset("application-metric")) {
-				return invalid("spec.alerts."+name+".metric", "selected preset or detection mode requires modern-26.10.1")
+			if !modern && alert.Metric != nil && (alert.Metric.Detection.Dynamic != nil || alert.Metric.Preset == sentryv1alpha1.MetricPreset("logs") || alert.Metric.Preset == sentryv1alpha1.MetricPreset("application-metric") || alert.Metric.Preset == sentryv1alpha1.MetricPreset("crash-free-sessions") || alert.Metric.Preset == sentryv1alpha1.MetricPreset("crash-free-users")) {
+				return invalid("spec.alerts."+name+".metric", "selected preset or detection mode requires 26.10.1")
 			}
 			if !modern {
 				for index, action := range alert.Actions {
 					if action.GitHubIssue != nil {
-						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].githubIssue", name, index), "requires modern-26.10.1")
+						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].githubIssue", name, index), "requires 26.10.1")
 					}
 					if action.Status == sentryv1alpha1.AlertActionStatus("resolved") {
-						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].status", name, index), "resolved actions require modern-26.10.1")
+						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].status", name, index), "resolved actions require 26.10.1")
 					}
 					if alert.Metric != nil && action.Email != nil && action.Email.Target == sentryv1alpha1.EmailTarget("suggested-assignees") {
-						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].email.target", name, index), "suggested-assignees for metric alerts requires modern-26.10.1")
+						return invalid(fmt.Sprintf("spec.alerts.%s.actions[%d].email.target", name, index), "suggested-assignees for metric alerts requires 26.10.1")
 					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func crashFreeIntervalSupported(minutes int32) bool {
+	switch minutes {
+	case 30, 60, 120, 240, 720, 1440:
+		return true
+	default:
+		return false
+	}
+}
+
+func sortedMapKeys[T any](values map[string]T) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func legacyIssueThrottleSupported(minutes int32) bool {
+	switch minutes {
+	case 5, 10, 30, 60, 180, 720, 1440, 10080, 43200:
+		return true
+	default:
+		return false
+	}
+}
+
+func legacyIssueTriggerWindowSupported(trigger sentryv1alpha1.IssueTriggerType, minutes int32) bool {
+	switch trigger {
+	case sentryv1alpha1.IssueTriggerType("event-count"), sentryv1alpha1.IssueTriggerType("user-count"):
+		return minutes == 1 || minutes == 5 || minutes == 15 || minutes == 60 || minutes == 1440 || minutes == 10080
+	case sentryv1alpha1.IssueTriggerType("session-percentage"):
+		return minutes == 5 || minutes == 10 || minutes == 30 || minutes == 60
+	default:
+		return true
+	}
+}
+
+func legacyIssueTriggerWindowMessage(trigger sentryv1alpha1.IssueTriggerType) string {
+	if trigger == sentryv1alpha1.IssueTriggerType("session-percentage") {
+		return "must be one of 5, 10, 30, or 60 for a 24.7.1 session-percentage trigger"
+	}
+	return "must be one of 1, 5, 15, 60, 1440, or 10080 for a 24.7.1 event-count or user-count trigger"
 }
 
 func validateApplicationMetricExpression(expression sentryv1alpha1.ApplicationMetricExpression) error {

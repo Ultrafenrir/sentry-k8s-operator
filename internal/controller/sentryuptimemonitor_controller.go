@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -72,19 +73,21 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 	started := time.Now()
 	resource := &sentryv1alpha1.SentryUptimeMonitor{}
 	resourceFound := false
+	var readyBefore *metav1.Condition
 	defer func() {
 		r.Metrics.ObserveReconcile(controllerUptime, reconcileResult, reconcileErr, time.Since(started))
-		logUptimeMonitorReconcile(logf.FromContext(ctx), req, resource, resourceFound, reconcileResult, reconcileErr)
+		logUptimeMonitorReconcile(logf.FromContext(ctx), req, resource, resourceFound, readyBefore, reconcileResult, reconcileErr)
 	}()
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	resourceFound = true
+	readyBefore = copyCondition(meta.FindStatusCondition(resource.Status.Conditions, "Ready"))
 	if !resource.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, resource)
 	}
 	if err := validation.UptimeMonitor(resource.Spec); err != nil {
-		return r.report(ctx, resource, false, "SpecInvalid", "The Uptime Monitor specification is invalid.", "")
+		return r.report(ctx, resource, false, "SpecInvalid", "The Uptime Monitor specification is invalid: "+err.Error(), "")
 	}
 	if !controllerutil.ContainsFinalizer(resource, sentryUptimeMonitorFinalizer) {
 		base := resource.DeepCopy()
@@ -99,10 +102,10 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 		if errors.Is(err, errMonitorConnectionRuntimeInitializing) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return r.report(ctx, resource, false, monitorReason(err), monitorProjectFailureMessage(err), "")
+		return r.report(ctx, resource, false, monitorReason(err), fmt.Sprintf("SentryProject %q: %s", resource.Spec.ProjectRef, monitorProjectFailureMessage(err)), "")
 	}
-	if project.Connection.Spec.Compatibility == nil || project.Connection.Spec.Compatibility.Alerts != sentryv1alpha1.AlertCompatibilityModern26 {
-		return r.report(ctx, resource, false, "SpecIncompatible", "Uptime Monitors require the modern-26.10.1 compatibility profile.", "")
+	if project.Connection.Spec.Compatibility == nil || project.Connection.Spec.Compatibility.Alerts != sentryv1alpha1.AlertCompatibilitySentry26 {
+		return r.report(ctx, resource, false, "SpecIncompatible", "Uptime Monitors require the 26.10.1 compatibility profile.", "")
 	}
 	if err := r.ensureOwner(ctx, resource, project.Project); err != nil {
 		return ctrl.Result{}, err
@@ -110,7 +113,7 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 	adapter := r.adapter(project.Client)
 	request, err := r.uptimeRequest(ctx, adapter, project, resource)
 	if err != nil {
-		return r.report(ctx, resource, false, monitorReason(err), "Uptime Monitor inputs are unavailable or invalid.", "")
+		return r.report(ctx, resource, false, monitorReason(err), monitorOperationFailureMessage(err, "Uptime Monitor"), "")
 	}
 	digest := desiredDigest(request)
 	record, stateErr := r.MonitorBindings.Get(ctx, string(resource.UID))
@@ -129,9 +132,19 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 	} else if record.Binding.ProjectUID != string(project.Project.UID) || record.Binding.Connection != project.Connection.Name {
 		err = monitorstate.ErrInvalid
 	} else {
-		remote, _, err = adapter.GetUptime(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity)
-		needsUpdate := record.Binding.DesiredHash != digest || record.Binding.RemoteName != request.Name
-		if err == nil && needsUpdate {
+		var found bool
+		remote, found, err = adapter.GetUptime(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity)
+		if err == nil && !found {
+			remote, err = r.recoverOrCreate(ctx, adapter, project, resource, request)
+			mutated = err == nil
+			action = audit.ActionCreate
+		}
+		mismatch := ""
+		if err == nil {
+			mismatch = uptimeMismatch(remote, request)
+		}
+		needsUpdate := record.Binding.DesiredHash != digest || record.Binding.RemoteName != request.Name || mismatch != ""
+		if err == nil && found && needsUpdate {
 			if err = adapter.PreflightUptime(ctx, record.Binding.Organization, request); err == nil {
 				remote, err = adapter.UpdateUptime(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity, request)
 				mutated = err == nil
@@ -142,16 +155,21 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 				err = fmt.Errorf("uptime monitor verification failed: %s", mismatch)
 			}
 		}
-		if err == nil && needsUpdate {
+		if err == nil && (needsUpdate || remote.Identity != record.Binding.ExternalIdentity) {
 			next := record.Binding
 			next.DesiredHash = digest
 			next.RemoteName = request.Name
+			next.ExternalIdentity = remote.Identity
 			_, err = r.MonitorBindings.Update(ctx, record, next)
 		}
 	}
 	if err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Uptime Monitor reconciliation failed", "reason", monitorReason(err))
-		return r.report(ctx, resource, false, monitorReason(err), "Uptime Monitor reconciliation is safely blocked.", "")
+		reason := monitorReason(err)
+		message := monitorOperationFailureMessage(err, "Uptime Monitor")
+		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, reason, message) {
+			ctrl.LoggerFrom(ctx).Error(err, "Uptime Monitor cannot reach the requested state", "reason", reason)
+		}
+		return r.report(ctx, resource, false, reason, message, "")
 	}
 	if mutated {
 		if err := recordMonitorAudit(ctx, r.Audit, action, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
@@ -188,7 +206,7 @@ func (r *SentryUptimeMonitorReconciler) uptimeRequest(ctx context.Context, adapt
 			return request, err
 		}
 		if !found {
-			return request, fmt.Errorf("owner team not found")
+			return request, &monitorOwnerTeamNotFoundError{Team: resource.Spec.OwnerTeam}
 		}
 		value := "team:" + id
 		request.Owner = &value
@@ -200,19 +218,19 @@ func (r *SentryUptimeMonitorReconciler) uptimeRequest(ctx context.Context, adapt
 			secretClient = r.Client
 		}
 		if err := secretClient.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: "sentry-uptime-inputs"}, secret); err != nil {
-			return request, err
+			return request, &monitorSecretInputError{Input: "request inputs", Key: "configured keys"}
 		}
 		for _, header := range resource.Spec.Headers {
 			value, found := secret.Data[header.ValueFrom.Key]
 			if !found {
-				return request, fmt.Errorf("header input is unavailable")
+				return request, &monitorSecretInputError{Input: "header " + header.Name, Key: header.ValueFrom.Key}
 			}
 			request.Headers = append(request.Headers, [2]string{header.Name, string(value)})
 		}
 		if resource.Spec.BodyFrom != nil {
 			value, found := secret.Data[resource.Spec.BodyFrom.Key]
 			if !found {
-				return request, fmt.Errorf("body input is unavailable")
+				return request, &monitorSecretInputError{Input: "request body", Key: resource.Spec.BodyFrom.Key}
 			}
 			body := string(value)
 			request.Body = &body
@@ -350,10 +368,70 @@ func (r *SentryUptimeMonitorReconciler) reconcileDelete(ctx context.Context, res
 			if err := adapter.DeleteUptime(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
-			if err := recordMonitorAudit(ctx, r.Audit, audit.ActionDelete, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
+			if record.Binding.DeletionObservedAt != "" {
+				next := record.Binding
+				next.DeletionObservedAt = ""
+				if _, err := r.MonitorBindings.Update(ctx, record, next); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		project, err := r.ProjectBindings.GetBinding(ctx, record.Binding.ProjectUID)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if project.Binding.Organization != record.Binding.Organization || project.Binding.Slug != record.Binding.ProjectSlug || project.Binding.ExternalIdentity == "" {
+			return ctrl.Result{}, monitorstate.ErrInvalid
+		}
+		items, err := adapter.ListUptime(ctx, record.Binding.Organization, project.Binding.ExternalIdentity)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		verified, err := uptimeDeletionEvidence(items, record.Binding.ExternalIdentity, record.Binding.RemoteName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !verified {
+			if record.Binding.DeletionObservedAt != "" {
+				next := record.Binding
+				next.DeletionObservedAt = ""
+				updated, err := r.MonitorBindings.Update(ctx, record, next)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				record = updated
+			}
+			if err := adapter.DeleteUptime(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		if record.Binding.DeletionObservedAt == "" {
+			next := record.Binding
+			next.DeletionObservedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			if _, err := r.MonitorBindings.Update(ctx, record, next); err != nil {
+				return ctrl.Result{}, err
+			}
+			ctrl.LoggerFrom(ctx).Info("Uptime Monitor deletion verification started",
+				"monitor", client.ObjectKeyFromObject(resource).String(),
+				"reason", "DeletionVerificationPending",
+				"message", monitorDeletionVerificationMessage,
+			)
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		observedAt, err := time.Parse(time.RFC3339Nano, record.Binding.DeletionObservedAt)
+		if err != nil {
+			return ctrl.Result{}, monitorstate.ErrInvalid
+		}
+		if remaining := monitorDeletionStabilityWindow - time.Since(observedAt); remaining > 0 {
+			if remaining > 5*time.Second {
+				remaining = 5 * time.Second
+			}
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+		if err := recordMonitorAudit(ctx, r.Audit, audit.ActionDelete, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	if err := r.MonitorBindings.Delete(ctx, record); err != nil {
@@ -397,5 +475,5 @@ func (r *SentryUptimeMonitorReconciler) report(ctx context.Context, resource *se
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 func (r *SentryUptimeMonitorReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).For(&sentryv1alpha1.SentryUptimeMonitor{}).Named("sentryuptimemonitor").Complete(r)
+	return ctrl.NewControllerManagedBy(mgr).For(&sentryv1alpha1.SentryUptimeMonitor{}, builder.WithPredicates(primaryResourcePredicate())).Named("sentryuptimemonitor").Complete(r)
 }

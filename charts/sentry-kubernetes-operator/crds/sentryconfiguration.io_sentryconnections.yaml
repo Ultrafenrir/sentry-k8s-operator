@@ -58,8 +58,8 @@ spec:
                       AlertCompatibilityProfile is an explicit platform assertion about the target Sentry
                       alert API. The operator never infers this safety boundary from an unstable version route.
                     enum:
-                    - legacy-24.7.1
-                    - modern-26.10.1
+                    - 24.7.1
+                    - 26.10.1
                     type: string
                 type: object
               credentials:

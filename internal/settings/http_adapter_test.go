@@ -88,7 +88,7 @@ func TestHTTPAdapterRoundTripsBehaviorSettingsAsNarrowConditionalPatch(t *testin
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Set("ETag", `"behavior-8"`)
-			_, _ = w.Write([]byte(`{"resolveAge":24,"defaultEnvironment":"staging","storeCrashReports":0,"scrapeJavaScript":false,"relayPiiConfig":"{\"rules\":{},\"applications\":{}}","groupingEnhancements":"stack.module:\"vendor.*\" -group","fingerprintingRules":"message:\"timeout *\" -> timeout","builtinSymbolSources":["microsoft","nuget"],"allowedDomains":["preserve.example"]}`))
+			_, _ = w.Write([]byte(`{"resolveAge":24,"defaultEnvironment":"staging","storeCrashReports":0,"scrapeJavaScript":false,"enableAutoReleaseCreation":true,"relayPiiConfig":"{\"rules\":{},\"applications\":{}}","groupingEnhancements":"stack.module:\"vendor.*\" -group","fingerprintingRules":"message:\"timeout *\" -> timeout","builtinSymbolSources":["microsoft","nuget"],"allowedDomains":["preserve.example"],"securityToken":"token-value","securityTokenHeader":"X-Sentry-Security","verifySSL":true}`))
 		case http.MethodPut:
 			if r.Header.Get("If-Match") != `"behavior-8"` {
 				t.Errorf("If-Match=%q", r.Header.Get("If-Match"))
@@ -112,10 +112,11 @@ func TestHTTPAdapterRoundTripsBehaviorSettingsAsNarrowConditionalPatch(t *testin
 	adapter := &HTTPAdapter{Client: client}
 	state, err := adapter.GetProjectState(context.Background(), "company", "checkout")
 	if err != nil || state.ResolveAge == nil || *state.ResolveAge != 24 || state.DefaultEnvironment == nil || *state.DefaultEnvironment != "staging" ||
-		state.StoreCrashReports == nil || *state.StoreCrashReports != 0 || state.ScrapeJavaScript == nil || *state.ScrapeJavaScript ||
+		state.StoreCrashReports == nil || *state.StoreCrashReports != 0 || state.ScrapeJavaScript == nil || *state.ScrapeJavaScript || state.ReleaseAutoCreation == nil || !*state.ReleaseAutoCreation ||
 		state.RelayPIIConfig == nil || state.GroupingEnhancements == nil || state.FingerprintingRules == nil ||
 		state.BuiltinSymbolSources == nil || !reflect.DeepEqual(*state.BuiltinSymbolSources, []string{"microsoft", "nuget"}) ||
-		state.AllowedDomains == nil || !reflect.DeepEqual(*state.AllowedDomains, []string{"preserve.example"}) {
+		state.AllowedDomains == nil || !reflect.DeepEqual(*state.AllowedDomains, []string{"preserve.example"}) ||
+		state.SecurityToken == nil || *state.SecurityToken != "token-value" || state.SecurityTokenHeader == nil || *state.SecurityTokenHeader != "X-Sentry-Security" || state.VerifySSL == nil || !*state.VerifySSL {
 		t.Fatalf("state=%#v err=%v", state, err)
 	}
 	resolve := int64(72)
@@ -123,10 +124,12 @@ func TestHTTPAdapterRoundTripsBehaviorSettingsAsNarrowConditionalPatch(t *testin
 	crashLimit := int32(-1)
 	scrape := true
 	allowedDomains := []string{"*.checkout.example.com", "https://checkout.example.com:443"}
+	securityToken, securityHeader, verifySSL := "rotated-token", "X-Rotated-Token", false
 	if err := adapter.UpdateProjectState(context.Background(), "company", "checkout", ProjectPatch{
 		ResolveAge: &resolve, DefaultEnvironment: &environment,
 		StoreCrashReports: &crashLimit, ScrapeJavaScript: &scrape,
 		AllowedDomains: &allowedDomains,
+		SecurityToken:  &securityToken, SecurityTokenHeader: &securityHeader, VerifySSL: &verifySSL,
 	}, state.ETag); err != nil {
 		t.Fatal(err)
 	}
@@ -134,8 +137,25 @@ func TestHTTPAdapterRoundTripsBehaviorSettingsAsNarrowConditionalPatch(t *testin
 		"resolveAge": float64(72), "defaultEnvironment": "production",
 		"storeCrashReports": float64(-1), "scrapeJavaScript": true,
 		"allowedDomains": []any{"*.checkout.example.com", "https://checkout.example.com:443"},
+		"securityToken":  "rotated-token", "securityTokenHeader": "X-Rotated-Token", "verifySSL": false,
 	}) {
 		t.Fatalf("update=%#v", update)
+	}
+}
+
+func TestHTTPAdapterReadsLegacyReleaseAutoCreationField(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"sentry:release-auto-creation":false}`))
+	}))
+	defer server.Close()
+	client, err := sentryapi.NewClient(sentryapi.Config{BaseURL: server.URL, CABundle: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := (&HTTPAdapter{Client: client}).GetProjectState(context.Background(), "company", "checkout")
+	if err != nil || state.ReleaseAutoCreation == nil || *state.ReleaseAutoCreation {
+		t.Fatalf("state=%#v err=%v", state, err)
 	}
 }
 

@@ -45,3 +45,15 @@ func TestMonitorProjectFailuresAreActionable(t *testing.T) {
 		}
 	}
 }
+
+func TestMonitorInputFailuresNameTheBrokenReference(t *testing.T) {
+	ownerErr := &monitorOwnerTeamNotFoundError{Team: "missing-team"}
+	if got := monitorReason(ownerErr); got != "OwnerTeamNotFound" || !strings.Contains(monitorOperationFailureMessage(ownerErr, "Cron Monitor"), "missing-team") {
+		t.Fatalf("owner failure reason=%q message=%q", got, monitorOperationFailureMessage(ownerErr, "Cron Monitor"))
+	}
+	inputErr := &monitorSecretInputError{Input: "header X-Test", Key: "missing-key"}
+	message := monitorOperationFailureMessage(inputErr, "Uptime Monitor")
+	if got := monitorReason(inputErr); got != "InputUnavailable" || !strings.Contains(message, "missing-key") || !strings.Contains(message, "sentry-uptime-inputs") {
+		t.Fatalf("input failure reason=%q message=%q", got, message)
+	}
+}

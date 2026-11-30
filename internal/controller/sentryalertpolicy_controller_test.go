@@ -85,6 +85,25 @@ func TestAlertPolicyPendingRolloutIsRequeued(t *testing.T) {
 	}
 }
 
+func TestAlertPolicyFinalizerPatchRequestsStatusReconcile(t *testing.T) {
+	t.Parallel()
+	result := alertPolicyFinalizerResult()
+	if !result.Requeue || result.RequeueAfter != 0 {
+		t.Fatalf("finalizer result = %#v, want immediate requeue", result)
+	}
+}
+
+func TestPolicyRequestsIncludeDetachedAndCurrentPolicies(t *testing.T) {
+	t.Parallel()
+	oldProject := &sentryv1alpha1.SentryProject{Spec: sentryv1alpha1.SentryProjectSpec{AlertPolicy: "old-policy"}}
+	newProject := &sentryv1alpha1.SentryProject{Spec: sentryv1alpha1.SentryProjectSpec{AlertPolicies: []string{"new-policy", "shared-policy"}}}
+
+	requests := policyRequestsForProjectObjects(oldProject, newProject)
+	if len(requests) != 3 || requests[0].Name != "new-policy" || requests[1].Name != "old-policy" || requests[2].Name != "shared-policy" {
+		t.Fatalf("policy requests = %#v", requests)
+	}
+}
+
 func TestRemovedPolicyRetainsAuthorityForExactProtectedChildCleanup(t *testing.T) {
 	t.Parallel()
 

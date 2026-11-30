@@ -162,6 +162,32 @@ func TestPublisherDoesNotRecreateMissingSharedSecretDuringRevoke(t *testing.T) {
 	}
 }
 
+func TestPublisherDeletesOnlyEmptyOperatorOwnedSecret(t *testing.T) {
+	t.Parallel()
+	owned := emptyDSNSecret()
+	owned.Labels = map[string]string{dsnManagedByLabel: "true"}
+	owned.Data["checkout"] = []byte(testPublicDSN)
+	publisher, kubeClient := testPublisher(t, owned)
+	state := binding.DSNBinding{CurrentSecret: sentryv1alpha1.DSNSecretName}
+	if err := publisher.Revoke(context.Background(), testProject(), state, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	err := kubeClient.Get(context.Background(), types.NamespacedName{Namespace: "payments", Name: sentryv1alpha1.DSNSecretName}, &corev1.Secret{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("empty operator-owned Secret remains: %v", err)
+	}
+
+	unowned := emptyDSNSecret()
+	unowned.Data["checkout"] = []byte(testPublicDSN)
+	publisher, kubeClient = testPublisher(t, unowned)
+	if err := publisher.Revoke(context.Background(), testProject(), state, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if secret := loadDSNSecret(t, kubeClient); len(secret.Data) != 0 {
+		t.Fatalf("unowned Secret data = %#v", secret.Data)
+	}
+}
+
 func testPublisher(t *testing.T, objects ...client.Object) (*Publisher, client.Client) {
 	t.Helper()
 	scheme := runtime.NewScheme()

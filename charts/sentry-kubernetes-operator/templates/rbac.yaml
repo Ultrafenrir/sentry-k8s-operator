@@ -8,7 +8,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["sentry-dsn"]
-    verbs: ["get", "patch", "update"]
+    verbs: ["get", "patch", "update", "delete"]
   # Kubernetes cannot restrict create by resourceNames because the authorization
   # request targets the Secret collection. Controller code creates only sentry-dsn.
   - apiGroups: [""]

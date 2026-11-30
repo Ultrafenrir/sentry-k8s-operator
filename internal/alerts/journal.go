@@ -41,6 +41,9 @@ type mutation struct {
 	Authorize     Authorization
 	Apply         func(context.Context) error
 	Verify        func(context.Context) (bool, error)
+	// AllowSupersede is set only when Apply first performs an ownership-checked
+	// cleanup of older deterministic remote identities for the same local key.
+	AllowSupersede bool
 }
 
 // runMutation makes an idempotent exact-identity mutation crash safe. Submitted is written
@@ -68,7 +71,17 @@ func runMutation(ctx context.Context, journal sentryapi.OperationJournal, value 
 				return verifyErr
 			}
 			if !verified {
-				return ErrJournalConflict
+				if !value.AllowSupersede {
+					return ErrJournalConflict
+				}
+				replacement := current
+				replacement.IdempotencyHash = value.Hash
+				replacement.Phase = sentryapi.OperationPlanned
+				replacement.Revision++
+				if err := journal.CompareAndSwap(ctx, current.Revision, replacement); err != nil {
+					return err
+				}
+				return submitMutation(ctx, journal, replacement, value, true)
 			}
 			replacement := current
 			replacement.IdempotencyHash = value.Hash
@@ -132,10 +145,19 @@ func submitMutation(ctx context.Context, journal sentryapi.OperationJournal, cur
 		return err
 	}
 	if err := value.Authorize(ctx); err != nil {
-		return auditFailure(ctx, value, submitted, audit.ReasonAuthorization, err)
+		if auditErr := recordAudit(ctx, value, submitted, audit.OutcomeFailed, audit.ReasonAuthorization); auditErr != nil {
+			return auditErr
+		}
+		return failMutation(ctx, journal, submitted, err)
 	}
 	if err := value.Apply(ctx); err != nil {
-		return auditFailure(ctx, value, submitted, audit.ReasonApply, err)
+		if auditErr := recordAudit(ctx, value, submitted, audit.OutcomeFailed, audit.ReasonApply); auditErr != nil {
+			return auditErr
+		}
+		if definitiveApplyFailure(err) {
+			return failMutation(ctx, journal, submitted, err)
+		}
+		return err
 	}
 	verified, err := value.Verify(ctx)
 	if err != nil {
@@ -148,6 +170,30 @@ func submitMutation(ctx context.Context, journal sentryapi.OperationJournal, cur
 		return err
 	}
 	return finishMutation(ctx, journal, submitted)
+}
+
+// failMutation closes an intent that is known not to have changed Sentry. Authorization
+// failures happen before Apply, while non-retryable 4xx responses prove that Sentry rejected
+// the request. Transport and server failures remain Submitted because their outcome is unknown.
+func failMutation(ctx context.Context, journal sentryapi.OperationJournal, submitted sentryapi.Operation, operationErr error) error {
+	failed := submitted
+	failed.Phase = sentryapi.OperationFailed
+	failed.Revision++
+	if err := journal.CompareAndSwap(ctx, submitted.Revision, failed); err != nil {
+		return errors.Join(operationErr, err)
+	}
+	return operationErr
+}
+
+func definitiveApplyFailure(err error) bool {
+	var apiErr *sentryapi.APIError
+	if sentryapi.AsAPIError(err, &apiErr) {
+		return apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.Kind != sentryapi.ErrorRateLimited
+	}
+	return errors.Is(err, ErrInvalidInput) ||
+		errors.Is(err, ErrLegacyInvalidState) ||
+		errors.Is(err, ErrLegacyDestinationUnsupported) ||
+		errors.Is(err, ErrAdapterUnavailable)
 }
 
 func recordAudit(ctx context.Context, value mutation, operation sentryapi.Operation, outcome audit.Outcome, reason audit.Reason) error {

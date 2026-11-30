@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -69,19 +70,21 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	started := time.Now()
 	resource := &sentryv1alpha1.SentryCronMonitor{}
 	resourceFound := false
+	var readyBefore *metav1.Condition
 	defer func() {
 		r.Metrics.ObserveReconcile(controllerCronMonitor, reconcileResult, reconcileErr, time.Since(started))
-		logCronMonitorReconcile(logf.FromContext(ctx), req, resource, resourceFound, reconcileResult, reconcileErr)
+		logCronMonitorReconcile(logf.FromContext(ctx), req, resource, resourceFound, readyBefore, reconcileResult, reconcileErr)
 	}()
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	resourceFound = true
+	readyBefore = copyCondition(meta.FindStatusCondition(resource.Status.Conditions, "Ready"))
 	if !resource.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, resource)
 	}
 	if err := validation.CronMonitor(resource.Spec); err != nil {
-		return r.report(ctx, resource, false, "SpecInvalid", "The Cron Monitor specification is invalid.", "")
+		return r.report(ctx, resource, false, "SpecInvalid", "The Cron Monitor specification is invalid: "+err.Error(), "")
 	}
 	if !controllerutil.ContainsFinalizer(resource, sentryCronMonitorFinalizer) {
 		base := resource.DeepCopy()
@@ -96,7 +99,7 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if errors.Is(err, errMonitorConnectionRuntimeInitializing) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return r.report(ctx, resource, false, monitorReason(err), monitorProjectFailureMessage(err), "")
+		return r.report(ctx, resource, false, monitorReason(err), fmt.Sprintf("SentryProject %q: %s", resource.Spec.ProjectRef, monitorProjectFailureMessage(err)), "")
 	}
 	if err := r.ensureOwner(ctx, resource, project.Project); err != nil {
 		return ctrl.Result{}, err
@@ -104,7 +107,7 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	adapter := r.adapter(project.Client)
 	request, err := r.cronRequest(ctx, adapter, project, resource)
 	if err != nil {
-		return r.report(ctx, resource, false, monitorReason(err), "The Cron Monitor owner could not be resolved.", "")
+		return r.report(ctx, resource, false, monitorReason(err), monitorOperationFailureMessage(err, "Cron Monitor"), "")
 	}
 	digest := desiredDigest(request)
 	record, stateErr := r.MonitorBindings.Get(ctx, string(resource.UID))
@@ -140,8 +143,12 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 	}
 	if err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Cron Monitor reconciliation failed", "reason", monitorReason(err))
-		return r.report(ctx, resource, false, monitorReason(err), "Cron Monitor reconciliation is safely blocked.", "")
+		reason := monitorReason(err)
+		message := monitorOperationFailureMessage(err, "Cron Monitor")
+		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, reason, message) {
+			ctrl.LoggerFrom(ctx).Error(err, "Cron Monitor cannot reach the requested state", "reason", reason)
+		}
+		return r.report(ctx, resource, false, reason, message, "")
 	}
 	if mutated {
 		if err := recordMonitorAudit(ctx, r.Audit, action, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
@@ -157,7 +164,7 @@ func cronMonitorExternalURL(baseURL, organization, project, monitorSlug string, 
 	organization = url.PathEscape(organization)
 	project = url.PathEscape(project)
 	monitorSlug = url.PathEscape(monitorSlug)
-	if compatibility != nil && compatibility.Alerts == sentryv1alpha1.AlertCompatibilityLegacy24 {
+	if compatibility != nil && compatibility.Alerts == sentryv1alpha1.AlertCompatibilitySentry24 {
 		return fmt.Sprintf("%s/organizations/%s/crons/%s/%s/", base, organization, project, monitorSlug)
 	}
 	return fmt.Sprintf("%s/organizations/%s/issues/alerts/rules/crons/%s/%s/details/", base, organization, project, monitorSlug)
@@ -191,7 +198,7 @@ func (r *SentryCronMonitorReconciler) cronRequest(ctx context.Context, adapter C
 			return request, err
 		}
 		if !found {
-			return request, fmt.Errorf("owner team not found")
+			return request, &monitorOwnerTeamNotFoundError{Team: resource.Spec.OwnerTeam}
 		}
 		owner := "team:" + id
 		request.Owner = &owner
@@ -295,19 +302,76 @@ func (r *SentryCronMonitorReconciler) reconcileDelete(ctx context.Context, resou
 			return ctrl.Result{}, err
 		}
 		if found && !monitorDeletionPending(remote.Identity, record.Binding.ExternalIdentity, remote.Status) {
-			// Sentry 24 can retain a hidden pending_deletion tombstone indefinitely.
-			// A tombstone with the pinned ID is verified deletion evidence; only an
-			// active remote must still pass the ownership check before DELETE.
 			if remote.Slug != record.Binding.RemoteName {
 				return ctrl.Result{}, monitorstate.ErrInvalid
 			}
 			if err := adapter.DeleteCron(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
-			if err := recordMonitorAudit(ctx, r.Audit, audit.ActionDelete, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
+			if record.Binding.DeletionObservedAt != "" {
+				next := record.Binding
+				next.DeletionObservedAt = ""
+				if _, err := r.MonitorBindings.Update(ctx, record, next); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		project, err := r.ProjectBindings.GetBinding(ctx, record.Binding.ProjectUID)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if project.Binding.Organization != record.Binding.Organization || project.Binding.Slug != record.Binding.ProjectSlug || project.Binding.ExternalIdentity == "" {
+			return ctrl.Result{}, monitorstate.ErrInvalid
+		}
+		items, err := adapter.ListCron(ctx, record.Binding.Organization, project.Binding.ExternalIdentity)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		verified, err := cronDeletionEvidence(items, record.Binding.ExternalIdentity, record.Binding.RemoteName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !verified {
+			if record.Binding.DeletionObservedAt != "" {
+				next := record.Binding
+				next.DeletionObservedAt = ""
+				updated, err := r.MonitorBindings.Update(ctx, record, next)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				record = updated
+			}
+			if err := adapter.DeleteCron(ctx, record.Binding.Organization, record.Binding.ProjectSlug, record.Binding.ExternalIdentity); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		if record.Binding.DeletionObservedAt == "" {
+			next := record.Binding
+			next.DeletionObservedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			if _, err := r.MonitorBindings.Update(ctx, record, next); err != nil {
+				return ctrl.Result{}, err
+			}
+			ctrl.LoggerFrom(ctx).Info("Cron Monitor deletion verification started",
+				"monitor", client.ObjectKeyFromObject(resource).String(),
+				"reason", "DeletionVerificationPending",
+				"message", monitorDeletionVerificationMessage,
+			)
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		observedAt, err := time.Parse(time.RFC3339Nano, record.Binding.DeletionObservedAt)
+		if err != nil {
+			return ctrl.Result{}, monitorstate.ErrInvalid
+		}
+		if remaining := monitorDeletionStabilityWindow - time.Since(observedAt); remaining > 0 {
+			if remaining > 5*time.Second {
+				remaining = 5 * time.Second
+			}
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+		if err := recordMonitorAudit(ctx, r.Audit, audit.ActionDelete, resource.Namespace+"/"+resource.Name, resource.Generation); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	if err := r.MonitorBindings.Delete(ctx, record); err != nil {
@@ -353,5 +417,5 @@ func (r *SentryCronMonitorReconciler) report(ctx context.Context, resource *sent
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 func (r *SentryCronMonitorReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).For(&sentryv1alpha1.SentryCronMonitor{}).Named("sentrycronmonitor").Complete(r)
+	return ctrl.NewControllerManagedBy(mgr).For(&sentryv1alpha1.SentryCronMonitor{}, builder.WithPredicates(primaryResourcePredicate())).Named("sentrycronmonitor").Complete(r)
 }

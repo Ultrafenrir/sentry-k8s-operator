@@ -71,4 +71,9 @@ func TestStoreRejectsIncompleteState(t *testing.T) {
 	if _, err := store.Create(context.Background(), invalid); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing identity error = %v", err)
 	}
+	invalid = NewBinding("Cron", "apps", "checkout", "uid-1", "project-uid", "primary", "company", "checkout", "remote-1", "slug", strings.Repeat("a", 64))
+	invalid.DeletionObservedAt = "not-a-timestamp"
+	if _, err := store.Create(context.Background(), invalid); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid deletion observation error = %v", err)
+	}
 }

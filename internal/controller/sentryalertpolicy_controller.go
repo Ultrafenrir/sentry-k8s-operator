@@ -19,8 +19,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	controllerevent "sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -54,14 +57,16 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	started := time.Now()
 	policy := &sentryv1alpha1.SentryAlertPolicy{}
 	resourceFound := false
+	var readyBefore *metav1.Condition
 	defer func() {
 		r.Metrics.ObserveReconcile(controllerAlertPolicy, reconcileResult, reconcileErr, time.Since(started))
-		logAlertPolicyReconcile(logf.FromContext(ctx), req, policy, resourceFound, reconcileResult, reconcileErr)
+		logAlertPolicyReconcile(logf.FromContext(ctx), req, policy, resourceFound, readyBefore, reconcileResult, reconcileErr)
 	}()
 	if err := r.Get(ctx, req.NamespacedName, policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	resourceFound = true
+	readyBefore = copyCondition(meta.FindStatusCondition(policy.Status.Conditions, "Ready"))
 	if policy.DeletionTimestamp.IsZero() {
 		if !containsString(policy.Finalizers, sentryAlertPolicyFinalizer) {
 			base := policy.DeepCopy()
@@ -69,7 +74,7 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			if err := r.Patch(ctx, policy, client.MergeFrom(base)); err != nil {
 				return ctrl.Result{}, err
 			}
-			return ctrl.Result{}, nil
+			return alertPolicyFinalizerResult(), nil
 		}
 	} else {
 		if !containsString(policy.Finalizers, sentryAlertPolicyFinalizer) {
@@ -147,12 +152,18 @@ func (r *SentryAlertPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if pending > 0 || failed > 0 {
 		rolloutStatus, rolloutReason = metav1.ConditionFalse, "RolloutIncomplete"
 	}
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "RolloutComplete", Status: rolloutStatus, ObservedGeneration: policy.Generation, Reason: rolloutReason, Message: "Aggregate project rollout status is current."})
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "RolloutComplete", Status: rolloutStatus, ObservedGeneration: policy.Generation, Reason: rolloutReason, Message: "All policy-owned notification targets and alerts have been evaluated across consuming projects."})
 	if err := r.Status().Patch(ctx, policy, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, err
 	}
 	emitConditionChangesObserved(r.Recorder, r.Metrics, controllerAlertPolicy, policy, base.Status.Conditions, policy.Status.Conditions)
 	return alertPolicyRolloutResult(pending), nil
+}
+
+func alertPolicyFinalizerResult() ctrl.Result {
+	// The primary-resource predicate intentionally ignores metadata-only updates. Explicitly
+	// enqueue the object after the finalizer patch so every newly created policy gets status.
+	return ctrl.Result{Requeue: true}
 }
 
 func alertPolicyRolloutResult(pending int32) ctrl.Result {
@@ -199,24 +210,58 @@ func policyConsumerRolloutStatus(policy *sentryv1alpha1.SentryAlertPolicy, proje
 
 func (r *SentryAlertPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sentryv1alpha1.SentryAlertPolicy{}).
-		Watches(&sentryv1alpha1.SentryProject{}, handler.EnqueueRequestsFromMapFunc(r.policyForProject)).
+		For(&sentryv1alpha1.SentryAlertPolicy{}, builder.WithPredicates(primaryResourcePredicate())).
+		Watches(&sentryv1alpha1.SentryProject{}, r.projectPolicyEventHandler()).
 		Watches(&sentryv1alpha1.SentryConnection{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConnection)).
 		Named("sentryalertpolicy").
 		Complete(r)
 }
 
-func (r *SentryAlertPolicyReconciler) policyForProject(_ context.Context, object client.Object) []reconcile.Request {
-	project, ok := object.(*sentryv1alpha1.SentryProject)
-	if !ok {
-		return nil
+func (r *SentryAlertPolicyReconciler) projectPolicyEventHandler() handler.EventHandler {
+	enqueue := func(requests []reconcile.Request, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		for _, request := range requests {
+			queue.Add(request)
+		}
 	}
-	names := project.Spec.AlertPolicies
-	if len(names) == 0 && project.Spec.AlertPolicy != "" {
-		names = []string{project.Spec.AlertPolicy}
+	return handler.Funcs{
+		CreateFunc: func(_ context.Context, event controllerevent.CreateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(policyRequestsForProjectObjects(event.Object), queue)
+		},
+		UpdateFunc: func(_ context.Context, event controllerevent.UpdateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			// Include both objects so detaching or replacing a policy also refreshes the
+			// aggregate status of the policy that is no longer present in the new spec.
+			enqueue(policyRequestsForProjectObjects(event.ObjectOld, event.ObjectNew), queue)
+		},
+		DeleteFunc: func(_ context.Context, event controllerevent.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(policyRequestsForProjectObjects(event.Object), queue)
+		},
+		GenericFunc: func(_ context.Context, event controllerevent.GenericEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(policyRequestsForProjectObjects(event.Object), queue)
+		},
 	}
-	requests := make([]reconcile.Request, 0, len(names))
-	for _, name := range names {
+}
+
+func policyRequestsForProjectObjects(objects ...client.Object) []reconcile.Request {
+	names := make(map[string]bool)
+	for _, object := range objects {
+		project, ok := object.(*sentryv1alpha1.SentryProject)
+		if !ok || project == nil {
+			continue
+		}
+		for _, name := range project.Spec.AlertPolicies {
+			names[name] = true
+		}
+		if len(project.Spec.AlertPolicies) == 0 && project.Spec.AlertPolicy != "" {
+			names[project.Spec.AlertPolicy] = true
+		}
+	}
+	ordered := make([]string, 0, len(names))
+	for name := range names {
+		ordered = append(ordered, name)
+	}
+	slices.Sort(ordered)
+	requests := make([]reconcile.Request, 0, len(ordered))
+	for _, name := range ordered {
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
 	}
 	return requests

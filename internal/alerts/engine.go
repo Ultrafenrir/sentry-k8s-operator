@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 
@@ -64,6 +65,20 @@ var (
 	ErrExternalMissing    = errors.New("bound external alert is missing")
 	ErrOwnershipLost      = errors.New("bound external alert ownership evidence is missing")
 )
+
+// DestinationUnavailableError names the readable notification target that prevents an alert
+// from being rendered. It never contains an integration ID or protected routing state.
+type DestinationUnavailableError struct {
+	Name string
+}
+
+func (e *DestinationUnavailableError) Error() string {
+	return "alert notification target is not active: " + e.Name
+}
+
+func (e *DestinationUnavailableError) Unwrap() error {
+	return ErrInvalidInput
+}
 
 var localKeyPattern = regexp.MustCompile(`^[a-z](?:[a-z0-9-]*[a-z0-9])?$`)
 
@@ -277,7 +292,7 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) (result Result) {
 	for _, key := range desiredKeys {
 		desired := normalize(input.Desired[key])
 		if err := validateDesired(key, desired, input.Destinations, input.AllowedOwnerUIDs != nil); err != nil {
-			result.Statuses[key] = Status{State: StateError, Reason: "InvalidAlert", Err: err}
+			result.Statuses[key] = Status{State: StateError, Reason: reasonFor(err), Err: err}
 			continue
 		}
 		validKeys = append(validKeys, key)
@@ -321,10 +336,14 @@ func (e *Engine) ensureOne(ctx context.Context, input Input, capability Capabili
 		Key: operationKey("ensure", input, key), Kind: "EnsureAlert",
 		LocalResource: input.ProjectSlug + "/" + key, Hash: hash,
 		Audit: e.Audit, Action: audit.ActionEnsure, Authorize: input.Authorize,
+		AllowSupersede: capability.Name == ModernMetricIssueAdapter,
 		Apply: func(ctx context.Context) error {
-			var err error
-			observed, err = e.Adapter.Ensure(ctx, capability.Name, input.Organization, input.ProjectSlug, key, desired, input.Marker)
-			return err
+			var applyErr error
+			observed, applyErr = e.Adapter.Ensure(ctx, capability.Name, input.Organization, input.ProjectSlug, key, desired, input.Marker)
+			if applyErr != nil && capability.Name == ModernMetricIssueAdapter {
+				return fmt.Errorf("apply modern ensure for alert %q: %w", key, applyErr)
+			}
+			return applyErr
 		},
 		Verify: func(context.Context) (bool, error) {
 			if observed.Identity == "" {
@@ -347,14 +366,24 @@ func (e *Engine) updateOne(ctx context.Context, input Input, capability Capabili
 		return binding.AlertBinding{}, ErrOwnershipLost
 	}
 	observed, found, err := e.Adapter.Observe(ctx, current.Adapter, input.Organization, input.ProjectSlug, current.ExternalIdentity)
+	if current.Adapter == ModernMetricIssueAdapter && (!found || errors.Is(err, ErrModernInvalidState)) {
+		// A protected binding is sufficient proof that this operator owns the
+		// local alert key, but an interrupted workflow/detector transition can
+		// leave its remote pair absent or internally inconsistent. Modern Ensure
+		// performs an exact project/key/marker cleanup before recreating the pair.
+		return e.ensureOne(ctx, input, capability, key, desired, hash)
+	}
 	if err != nil {
 		return binding.AlertBinding{}, err
 	}
 	if !found {
 		return binding.AlertBinding{}, ErrExternalMissing
 	}
-	if err := verifyIdentity(observed, current, input.Marker); err != nil {
-		return binding.AlertBinding{}, err
+	if identityErr := verifyIdentity(observed, current, input.Marker); identityErr != nil {
+		if current.Adapter == ModernMetricIssueAdapter && (errors.Is(identityErr, ErrModernInvalidState) || (errors.Is(identityErr, ErrOwnershipLost) && observed.Adapter == current.Adapter && observed.Marker.Matches(input.Marker))) {
+			return e.ensureOne(ctx, input, capability, key, desired, hash)
+		}
+		return binding.AlertBinding{}, identityErr
 	}
 	updateKey := operationKey("update", input, key)
 	updatePending, err := pendingMutation(ctx, e.Journal, updateKey, hash)
@@ -528,6 +557,9 @@ func validateDesired(key string, desired Desired, destinations map[string]bindin
 		if desired.Metric.IntervalMinutes < 1 || desired.Metric.IntervalMinutes > 1440 || desired.Metric.Detection.Kind == "" {
 			return ErrInvalidInput
 		}
+		if (desired.Metric.Preset == "crash-free-sessions" || desired.Metric.Preset == "crash-free-users") && !crashFreeIntervalSupported(desired.Metric.IntervalMinutes) {
+			return ErrInvalidInput
+		}
 		if (desired.Metric.Preset == "application-metric") != (desired.Metric.ApplicationMetric != nil) {
 			return ErrInvalidInput
 		}
@@ -556,7 +588,7 @@ func validateDesired(key string, desired Desired, destinations map[string]bindin
 		seen[name] = struct{}{}
 		destination, ok := destinations[name]
 		if !ok || destination.State != "Active" {
-			return ErrInvalidInput
+			return &DestinationUnavailableError{Name: name}
 		}
 	}
 	for _, action := range desired.Actions {
@@ -565,7 +597,7 @@ func validateDesired(key string, desired Desired, destinations map[string]bindin
 			selected++
 			destination, ok := destinations[action.Destination]
 			if !ok || destination.State != "Active" {
-				return ErrInvalidInput
+				return &DestinationUnavailableError{Name: action.Destination}
 			}
 		}
 		if action.EmailTarget != "" {
@@ -583,6 +615,15 @@ func validateDesired(key string, desired Desired, destinations map[string]bindin
 		}
 	}
 	return nil
+}
+
+func crashFreeIntervalSupported(minutes int32) bool {
+	switch minutes {
+	case 30, 60, 120, 240, 720, 1440:
+		return true
+	default:
+		return false
+	}
 }
 
 var applicationMetricValuePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:/-]{0,127}$`)
@@ -697,6 +738,25 @@ func newBinding(observed Observed, desired Desired) binding.AlertBinding {
 }
 
 func reasonFor(err error) string {
+	var apiErr *sentryapi.APIError
+	if sentryapi.AsAPIError(err, &apiErr) {
+		return map[sentryapi.ErrorKind]string{
+			sentryapi.ErrorInvalid:          "AlertSpecRejected",
+			sentryapi.ErrorUnauthorized:     "AlertCredentialsRejected",
+			sentryapi.ErrorPermissionDenied: "AlertPermissionDenied",
+			sentryapi.ErrorNotFound:         "AlertDependencyNotFound",
+			sentryapi.ErrorConflict:         "AlertConflict",
+			sentryapi.ErrorRateLimited:      "AlertRateLimited",
+			sentryapi.ErrorServer:           "AlertServerError",
+			sentryapi.ErrorTimeout:          "AlertAPITimeout",
+			sentryapi.ErrorTransport:        "AlertTransportError",
+			sentryapi.ErrorDecode:           "AlertResponseInvalid",
+		}[apiErr.Kind]
+	}
+	var destinationErr *DestinationUnavailableError
+	if errors.As(err, &destinationErr) {
+		return "AlertDestinationUnavailable"
+	}
 	switch {
 	case errors.Is(err, ErrOwnershipLost):
 		return "AlertOwnershipLost"
@@ -708,6 +768,16 @@ func reasonFor(err error) string {
 		return "AlertAdapterUnavailable"
 	case errors.Is(err, ErrModernDynamicUnavailable):
 		return "DynamicDetectionUnavailable"
+	case errors.Is(err, ErrJournalConflict):
+		return "AlertIntentConflict"
+	case errors.Is(err, ErrMutationUnverified):
+		return "AlertVerificationFailed"
+	case errors.Is(err, ErrAuditUnavailable):
+		return "AlertAuditUnavailable"
+	case errors.Is(err, ErrModernInvalidState):
+		return "AlertRemoteStateInvalid"
+	case errors.Is(err, binding.ErrInvalidRecord):
+		return "AlertProtectedStateInvalid"
 	case errors.Is(err, ErrInvalidInput):
 		return "InvalidAlert"
 	default:

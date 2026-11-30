@@ -21,7 +21,7 @@ func TestClusterSecretRBACIsRestrictedToFixedNamespaceSecrets(t *testing.T) {
 	template := string(content)
 	for _, required := range []string{
 		`resourceNames: ["sentry-dsn"]`,
-		`verbs: ["get", "patch", "update"]`,
+		`verbs: ["get", "patch", "update", "delete"]`,
 		`resources: ["secrets"]
     verbs: ["create"]`,
 		`resourceNames: ["sentry-project-inputs"]`,

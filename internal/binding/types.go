@@ -168,6 +168,7 @@ type ProjectBinding struct {
 	Organization      string                         `json:"organization"`
 	Slug              string                         `json:"slug"`
 	Owner             string                         `json:"owner,omitempty"`
+	PrimaryTeam       string                         `json:"primaryTeam,omitempty"`
 	Origin            Origin                         `json:"origin"`
 	AccessMode        string                         `json:"accessMode"`
 	ExternalIdentity  string                         `json:"externalIdentity,omitempty"`
@@ -204,14 +205,18 @@ type HandoffAuthorization struct {
 
 // ManagerClaim serializes writers across connection aliases for one project slug.
 type ManagerClaim struct {
-	Version          string                `json:"version"`
-	Installation     string                `json:"installation"`
-	Organization     string                `json:"organization"`
-	Slug             string                `json:"slug"`
-	Owner            string                `json:"owner"`
-	Manager          ProjectReference      `json:"manager"`
-	ExternalIdentity string                `json:"externalIdentity,omitempty"`
-	Handoff          *HandoffAuthorization `json:"handoff,omitempty"`
+	Version          string           `json:"version"`
+	Installation     string           `json:"installation"`
+	Organization     string           `json:"organization"`
+	Slug             string           `json:"slug"`
+	Owner            string           `json:"owner"`
+	Manager          ProjectReference `json:"manager"`
+	ExternalIdentity string           `json:"externalIdentity,omitempty"`
+	// Retained reserves the exact previously managed remote identity for a
+	// same-namespace/name recreation after lifecycle.onDelete=Retain. It is not
+	// an active manager and cannot authorize mutations by itself.
+	Retained bool                  `json:"retained,omitempty"`
+	Handoff  *HandoffAuthorization `json:"handoff,omitempty"`
 }
 
 type BindingRecord struct {

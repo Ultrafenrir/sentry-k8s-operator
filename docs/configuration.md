@@ -43,7 +43,7 @@ spec:
       name: sentry-private-ca
       key: ca.crt
   compatibility:
-    alerts: modern-26.10.1
+    alerts: 26.10.1
   ownership:
     region: eu-central
     role: Active
@@ -79,7 +79,7 @@ spec:
 | `spec.credentials.caBundleSecretRef` | Optional PEM CA bundle key in the operator namespace. |
 | `spec.transport.allowInsecureHTTP` | Allows plain HTTP for a trusted local stand only. |
 | `spec.transport.insecureSkipTLSVerify` | Disables HTTPS certificate and hostname verification. It cannot be combined with a CA bundle. |
-| `spec.compatibility.alerts` | Explicit alert API profile: `legacy-24.7.1` or `modern-26.10.1`. |
+| `spec.compatibility.alerts` | Exact tested Sentry API profile: `24.7.1` or `26.10.1`. |
 | `spec.ownership.region` | Stable regional installation name used for fencing. |
 | `spec.ownership.role` | `Active` may mutate; `Standby` observes protected ownership and does not steal it. |
 | `spec.ownership.revision` | Monotonically increasing platform fencing revision. |
@@ -175,12 +175,12 @@ be unique within its provider in one effective project.
 
 | Field | Meaning |
 | --- | --- |
-| `enabled` | Enables or mutes the managed rule. Defaults to `true`. |
+| `enabled` | Enables or mutes the managed rule. Defaults to `true`. `false` requires 26.10.1 because the 24.7.1 issue and metric APIs do not expose a reversible disable operation. |
 | `issue` / `metric` | Exactly one typed rule kind for new manifests. |
 | `actions` | Ordered email or destination actions. |
 | `ownerTeam` | Sentry team slug shown as the alert owner. |
 | `description` | Human-readable purpose of the rule. |
-| `throttleMinutes` | `0` means every trigger; otherwise a bounded notification interval. |
+| `throttleMinutes` | Notification interval. The 24.7.1 issue-alert API requires one of `5`, `10`, `30`, `60`, `180`, `720`, `1440`, `10080`, or `43200`; omission/zero is rejected before Sentry I/O for that profile. |
 
 The older `trigger`, `windowMinutes`, `threshold`, and `notify` fields remain only for compatibility
 with existing manifests. New configuration should use typed `issue`, `metric`, and `actions` blocks.
@@ -194,19 +194,43 @@ with existing manifests. New configuration should use typed `issue`, `metric`, a
 | `first-seen`, `regression`, `resolved`, `escalation` | None. |
 | `event-count`, `user-count`, `session-percentage` | Positive `windowMinutes` and `threshold`. |
 
+`resolved` and `escalation` require the 26.10.1 profile. The Sentry 24.7.1 rule catalog does not
+publish either condition, so the operator rejects them before mutation with the exact alert key
+and trigger index.
+
+For the 24.7.1 profile, `event-count` and `user-count` windows are `1`, `5`, `15`, `60`, `1440`,
+or `10080` minutes; `session-percentage` windows are `5`, `10`, `30`, or `60` minutes. The adapter
+serializes the hour/day/week choices using Sentry's exact `1h`, `1d`, and `1w` values.
+
 Filters have `type`, `operator`, optional `key`, and string `value`. Types are `age`, `assignment`,
 `category`, `frequency`, `priority`, `type`, `event-attribute`, `tag`, `latest-release`,
-`release-age`, and `level`. Operators are `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, and `contains`.
-The controller rejects combinations unsupported by the selected compatibility profile.
+`release-age`, and `level`. The valid operator and value are deliberately type-specific:
+
+| Type | Operator and value |
+| --- | --- |
+| `age` | `gt`, `gte`, `lt`, or `lte`; `value` is a positive number of minutes. |
+| `assignment` | `eq`; `value` is `unassigned`. |
+| `category` | `eq`; `value` is a category supported by the selected Sentry profile. |
+| `frequency` | `gte`; `value` is a positive occurrence count. |
+| `priority` | `gte`; `value` is `high`, `medium`, or `low` (26.10.1 only). |
+| `event-attribute`, `tag` | `eq`, `neq`, or `contains`; `key` names the attribute or tag. |
+| `latest-release` | `eq`; `value` is `true`. |
+| `release-age` | `gt`, `gte`, `lt`, or `lte`; `key` is the environment and `value` is `oldest` or `newest` (26.10.1 only). |
+| `level` | `eq`, `gte`, or `lte`; `value` is `fatal`, `error`, `warning`, `info`, `debug`, or `sample`. |
+| `type` | `eq`; value support depends on the 26.10.1 issue-type catalog. |
+
+The controller rejects invalid combinations and profile-specific fields before Sentry I/O.
 
 `issue.environment` is optional. On Sentry 24, the environment must already exist in Sentry before
 an alert can reference it; environments are normally created by ingested events.
 
 ### Metric alerts
 
-Metric presets are `error-count`, `affected-users`, `crash-free-sessions`, `crash-free-users`,
-`throughput`, `duration`, `failure-rate`, `largest-contentful-paint`, and modern-only `logs` and
-`application-metric`.
+Metric presets are `error-count`, `affected-users`, `throughput`, `duration`, `failure-rate`,
+`largest-contentful-paint`, and modern-profile `crash-free-sessions`, `crash-free-users`, `logs`,
+and `application-metric`. Sentry 24.7.1 does not map its Sessions dataset in the metric-alert
+endpoint, so the two crash-free presets are rejected before API mutation for that profile instead
+of surfacing Sentry's internal server error.
 `intervalMinutes` is the evaluation window and `environment` is optional.
 
 Exactly one detection block is required:
@@ -307,7 +331,7 @@ actions:
 `integration` and `repository` are the readable aliases declared under
 `SentryConnection.spec.integrations.sourceCode`; they are not Sentry numeric IDs. `labels` is
 optional and bounded to 20 entries, and `assignee` is optional. This action is available only for
-typed `issue` alerts with the `modern-26.10.1` profile. It is deliberately separate from Slack,
+typed `issue` alerts with the `26.10.1` profile. It is deliberately separate from Slack,
 PagerDuty, and email delivery, and it is rejected before Sentry I/O for metric alerts, legacy
 profiles, unknown aliases, or non-GitHub providers.
 
@@ -353,7 +377,16 @@ spec:
 | `spec.platform` | Optional create-time Sentry SDK platform hint. |
 | `spec.displayName` | Optional UI name; it does not change the stable slug. The slug is used when this field is omitted. |
 | `spec.paused` | Suspends project mutation while preserving protected state. |
-| `spec.lifecycle.onDelete` | `Retain` removes operator-owned children and releases ownership but keeps the project. `DeleteProject` guardedly deletes an operator-owned project. |
+| `spec.lifecycle.onDelete` | `Retain` removes operator-owned children and outputs, keeps the project and a minimal reclaim reservation, and allows the same namespace/name to be created again without enabling global adoption. `DeleteProject` guardedly deletes an operator-owned project. |
+
+After a managed `Retain` deletion, the operator keeps one protected manager-claim record containing
+only the project identity and ownership metadata; it contains no token, DSN, or Secret payload from
+Sentry. The remote project keeps its operator marker but is not reconciled while no CR exists. A
+new `SentryProject` with the same namespace, name, connection installation, organization, owner,
+and remote identity atomically consumes that reservation and resumes management. A different
+namespace/name or a replaced remote project is rejected. This makes delete-and-recreate work with
+the safe default `projectManagement.unmanagedProjects: Reject` without turning every unmarked
+Sentry project into an adoption candidate.
 
 Connection-wide `ownership.role` and `ownership.revision` determine which operator installation may
 mutate. `projectManagement.unmanagedProjects` determines whether an unmarked existing project is
@@ -426,12 +459,25 @@ settings:
     subjectTemplate: "$project: $title"
     minimumDigestMinutes: 5
     maximumDigestMinutes: 30
+  security:
+    tokenSecretRef:
+      name: sentry-project-inputs
+      key: security-token
+    tokenHeader: X-Sentry-Security
+    verifySSL: true
 ```
 
 `autoResolveHours: 0` disables auto-resolution. `crashReportLimit` uses `-1` for unlimited, `0` to
 disable storage, or a positive limit. An empty `defaultEnvironment` clears the selection without
 deleting an environment. `allowedDomains` owns a non-empty origin set; `*` allows every origin.
 `releaseAutoCreation` is modern-only.
+
+`security.tokenSecretRef` manages Sentry's project security token without placing its value in the
+CR, status, logs, or protected state. The reference must use the namespace-local
+`sentry-project-inputs` Secret. Removing the reference stops managing the remote token; rotate the
+Secret value to rotate the token. `security.tokenHeader` may be an empty string to restore Sentry's
+default header behavior. `security.verifySSL` controls certificate verification for outbound
+webhooks and service hooks.
 
 ### Inbound filters
 
@@ -667,7 +713,7 @@ field in the browser and this one field through read-after-write API evidence.
 
 ## Compatibility summary
 
-| Feature | `legacy-24.7.1` | `modern-26.10.1` |
+| Feature | `24.7.1` | `26.10.1` |
 | --- | --- | --- |
 | Project lifecycle, teams, ownership, code mappings, client keys | Yes | Yes |
 | Common filters, event PII, grouping, symbols, notification defaults | Yes | Yes |

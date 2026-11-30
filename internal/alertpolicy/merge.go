@@ -149,6 +149,14 @@ func validateAlertScope(alerts map[string]sentryv1alpha1.AlertSpec, targets map[
 				return ErrTargetNotFound
 			}
 		}
+		for _, action := range alert.Actions {
+			if action.Destination == "" {
+				continue
+			}
+			if _, found := targets[action.Destination]; !found {
+				return ErrTargetNotFound
+			}
+		}
 	}
 	return nil
 }

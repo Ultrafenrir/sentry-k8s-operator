@@ -118,7 +118,7 @@ type legacyMetricAction struct {
 	TargetIdentifier any    `json:"targetIdentifier"`
 	IntegrationID    int64  `json:"integrationId"`
 	InputChannelID   string `json:"inputChannelId,omitempty"`
-	Severity         string `json:"severity,omitempty"`
+	Priority         string `json:"priority,omitempty"`
 }
 
 type legacyMetricTrigger struct {

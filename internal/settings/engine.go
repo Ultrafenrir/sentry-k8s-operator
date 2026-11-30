@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,9 +34,12 @@ import (
 )
 
 var (
-	ErrInvalidDesiredState = errors.New("project settings desired state is invalid")
-	ErrUnsupportedFilter   = errors.New("required inbound filter is unavailable")
-	ErrVerification        = errors.New("project settings mutation did not round-trip")
+	ErrInvalidDesiredState  = errors.New("project settings desired state is invalid")
+	ErrInvalidSecurityToken = errors.New("project security token is invalid")
+	ErrUnsupportedFilter    = errors.New("required inbound filter is unavailable")
+	ErrVerification         = errors.New("project settings mutation did not round-trip")
+	securityTokenPattern    = regexp.MustCompile(`^[-a-zA-Z0-9+/=\s]+$`)
+	securityHeaderPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 )
 
 type Authorization func(context.Context) error
@@ -91,6 +95,9 @@ type ProjectState struct {
 	ReleaseAutoCreation  *bool
 	SubjectPrefix        *string
 	SubjectTemplate      *string
+	SecurityToken        *string
+	SecurityTokenHeader  *string
+	VerifySSL            *bool
 	DigestsMinDelay      *int32
 	DigestsMaxDelay      *int32
 	Options              map[string]any
@@ -115,6 +122,9 @@ type ProjectPatch struct {
 	ReleaseAutoCreation  *bool          `json:"enableAutoReleaseCreation,omitempty"`
 	SubjectPrefix        *string        `json:"subjectPrefix,omitempty"`
 	SubjectTemplate      *string        `json:"subjectTemplate,omitempty"`
+	SecurityToken        *string        `json:"securityToken,omitempty"`
+	SecurityTokenHeader  *string        `json:"securityTokenHeader,omitempty"`
+	VerifySSL            *bool          `json:"verifySSL,omitempty"`
 	DigestsMinDelay      *int32         `json:"digestsMinDelay,omitempty"`
 	DigestsMaxDelay      *int32         `json:"digestsMaxDelay,omitempty"`
 	Options              map[string]any `json:"options,omitempty"`
@@ -124,7 +134,7 @@ func (p ProjectPatch) Empty() bool {
 	return p.ScrubData == nil && p.ScrubDefaults == nil && p.ScrubIPAddresses == nil && p.SensitiveFields == nil && p.SafeFields == nil &&
 		p.ResolveAge == nil && p.DefaultEnvironment == nil && p.StoreCrashReports == nil && p.ScrapeJavaScript == nil && p.AllowedDomains == nil &&
 		p.RelayPIIConfig == nil && p.GroupingEnhancements == nil && p.FingerprintingRules == nil && p.BuiltinSymbolSources == nil &&
-		p.ReleaseAutoCreation == nil && p.SubjectPrefix == nil && p.SubjectTemplate == nil && p.DigestsMinDelay == nil && p.DigestsMaxDelay == nil && len(p.Options) == 0
+		p.ReleaseAutoCreation == nil && p.SubjectPrefix == nil && p.SubjectTemplate == nil && p.SecurityToken == nil && p.SecurityTokenHeader == nil && p.VerifySSL == nil && p.DigestsMinDelay == nil && p.DigestsMaxDelay == nil && len(p.Options) == 0
 }
 
 type Adapter interface {
@@ -135,11 +145,13 @@ type Adapter interface {
 }
 
 type Input struct {
-	Organization string
-	ProjectSlug  string
-	Desired      *sentryv1alpha1.ProjectSettings
-	Modern       bool
-	Authorize    Authorization
+	Organization  string
+	ProjectSlug   string
+	Desired       *sentryv1alpha1.ProjectSettings
+	Modern        bool
+	SecurityToken *string
+	SecurityErr   error
+	Authorize     Authorization
 }
 
 type Component struct {
@@ -148,6 +160,18 @@ type Component struct {
 	Err     error
 }
 
+// VerificationError identifies the exact fields that Sentry did not return
+// with their requested values after accepting an update.
+type VerificationError struct {
+	Fields []string
+}
+
+func (e *VerificationError) Error() string {
+	return fmt.Sprintf("%v: %s", ErrVerification, strings.Join(e.Fields, ", "))
+}
+
+func (e *VerificationError) Unwrap() error { return ErrVerification }
+
 type Result struct {
 	Filters       Component
 	PII           Component
@@ -155,10 +179,11 @@ type Result struct {
 	Grouping      Component
 	Symbolication Component
 	Notifications Component
+	Security      Component
 }
 
 func (r Result) Err() error {
-	return errors.Join(r.Filters.Err, r.PII.Err, r.Behavior.Err, r.Grouping.Err, r.Symbolication.Err, r.Notifications.Err)
+	return errors.Join(r.Filters.Err, r.PII.Err, r.Behavior.Err, r.Grouping.Err, r.Symbolication.Err, r.Notifications.Err, r.Security.Err)
 }
 
 type Engine struct {
@@ -193,6 +218,9 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 		if input.Desired.Notifications != nil {
 			result.Notifications = Component{Managed: true, Err: err}
 		}
+		if input.Desired.Security != nil {
+			result.Security = Component{Managed: true, Err: err}
+		}
 		return result
 	}
 	if input.Desired.Filters != nil {
@@ -219,7 +247,64 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 		result.Notifications.Managed = true
 		result.Notifications.Changed, result.Notifications.Err = e.reconcileNotifications(ctx, input, input.Desired.Notifications)
 	}
+	if input.Desired.Security != nil {
+		result.Security.Managed = true
+		result.Security.Changed, result.Security.Err = e.reconcileSecurity(ctx, input, input.Desired.Security)
+	}
 	return result
+}
+
+func (e *Engine) reconcileSecurity(ctx context.Context, input Input, desired *sentryv1alpha1.ProjectSecuritySettings) (int, error) {
+	if input.SecurityErr != nil {
+		return 0, input.SecurityErr
+	}
+	if desired.TokenSecretRef == nil && desired.TokenHeader == nil && desired.VerifySSL == nil {
+		return 0, nil
+	}
+	if desired.TokenSecretRef != nil && input.SecurityToken == nil || desired.TokenSecretRef == nil && input.SecurityToken != nil {
+		return 0, ErrInvalidDesiredState
+	}
+	if input.SecurityToken != nil && (len(*input.SecurityToken) == 0 || len(*input.SecurityToken) > 255 || !securityTokenPattern.MatchString(*input.SecurityToken)) {
+		return 0, ErrInvalidSecurityToken
+	}
+	current, err := e.Adapter.GetProjectState(ctx, input.Organization, input.ProjectSlug)
+	if err != nil {
+		return 0, err
+	}
+	patch := ProjectPatch{}
+	changed := 0
+	wantedToken := input.SecurityToken
+	if wantedToken != nil && !equalString(current.SecurityToken, wantedToken) {
+		patch.SecurityToken = wantedToken
+		changed++
+	}
+	if desired.TokenHeader != nil && !equalString(current.SecurityTokenHeader, desired.TokenHeader) {
+		patch.SecurityTokenHeader = desired.TokenHeader
+		changed++
+	}
+	if desired.VerifySSL != nil && !equalBool(current.VerifySSL, desired.VerifySSL) {
+		patch.VerifySSL = desired.VerifySSL
+		changed++
+	}
+	if patch.Empty() {
+		return 0, nil
+	}
+	if err := input.Authorize(ctx); err != nil {
+		return 0, err
+	}
+	if err := e.Adapter.UpdateProjectState(ctx, input.Organization, input.ProjectSlug, patch, current.ETag); err != nil {
+		return 0, err
+	}
+	observed, err := e.Adapter.GetProjectState(ctx, input.Organization, input.ProjectSlug)
+	if err != nil {
+		return changed, err
+	}
+	if wantedToken != nil && !equalString(observed.SecurityToken, wantedToken) ||
+		desired.TokenHeader != nil && !equalString(observed.SecurityTokenHeader, desired.TokenHeader) ||
+		desired.VerifySSL != nil && !equalBool(observed.VerifySSL, desired.VerifySSL) {
+		return changed, ErrVerification
+	}
+	return changed, nil
 }
 
 func (e *Engine) reconcileBehavior(ctx context.Context, input Input, desired *sentryv1alpha1.BehaviorSettings) (int, error) {
@@ -273,19 +358,31 @@ func (e *Engine) reconcileBehavior(ctx context.Context, input Input, desired *se
 	if err != nil {
 		return changed, err
 	}
-	if desired.AutoResolveHours != nil && !equalInt64(observed.ResolveAge, desired.AutoResolveHours) ||
-		desired.DefaultEnvironment != nil && !equalDefaultEnvironment(observed.DefaultEnvironment, desired.DefaultEnvironment) ||
-		desired.CrashReportLimit != nil && !equalInt32(observed.StoreCrashReports, desired.CrashReportLimit) ||
-		desired.ScrapeJavaScript != nil && !equalBool(observed.ScrapeJavaScript, desired.ScrapeJavaScript) ||
-		desired.ReleaseAutoCreation != nil && !equalBool(observed.ReleaseAutoCreation, desired.ReleaseAutoCreation) {
-		return changed, ErrVerification
+	failed := make([]string, 0, 6)
+	if desired.AutoResolveHours != nil && !equalInt64(observed.ResolveAge, desired.AutoResolveHours) {
+		failed = append(failed, "spec.settings.behavior.autoResolveHours")
+	}
+	if desired.DefaultEnvironment != nil && !equalDefaultEnvironment(observed.DefaultEnvironment, desired.DefaultEnvironment) {
+		failed = append(failed, "spec.settings.behavior.defaultEnvironment")
+	}
+	if desired.CrashReportLimit != nil && !equalInt32(observed.StoreCrashReports, desired.CrashReportLimit) {
+		failed = append(failed, "spec.settings.behavior.crashReportLimit")
+	}
+	if desired.ScrapeJavaScript != nil && !equalBool(observed.ScrapeJavaScript, desired.ScrapeJavaScript) {
+		failed = append(failed, "spec.settings.behavior.scrapeJavaScript")
+	}
+	if desired.ReleaseAutoCreation != nil && !equalBool(observed.ReleaseAutoCreation, desired.ReleaseAutoCreation) {
+		failed = append(failed, "spec.settings.behavior.releaseAutoCreation")
 	}
 	if desired.AllowedDomains != nil {
 		wanted := append([]string(nil), (*desired.AllowedDomains)...)
 		sort.Strings(wanted)
 		if observed.AllowedDomains == nil || !equalStringSets(*observed.AllowedDomains, wanted) {
-			return changed, ErrVerification
+			failed = append(failed, "spec.settings.behavior.allowedDomains")
 		}
+	}
+	if len(failed) > 0 {
+		return changed, &VerificationError{Fields: failed}
 	}
 	return changed, nil
 }
@@ -633,6 +730,12 @@ func (e *Engine) reconcileSymbolication(ctx context.Context, input Input, desire
 }
 
 func validate(desired *sentryv1alpha1.ProjectSettings) error {
+	if desired.Security != nil {
+		security := desired.Security
+		if security.TokenHeader != nil && (utf8.RuneCountInString(*security.TokenHeader) > 64 || !securityHeaderPattern.MatchString(*security.TokenHeader)) {
+			return ErrInvalidDesiredState
+		}
+	}
 	if desired.Behavior != nil {
 		behavior := desired.Behavior
 		if behavior.AutoResolveHours != nil && (*behavior.AutoResolveHours < 0 || *behavior.AutoResolveHours > 2147483647) {

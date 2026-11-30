@@ -65,3 +65,31 @@ func TestConditionEventsSuppressDefaultRegionalOwnershipNoise(t *testing.T) {
 	default:
 	}
 }
+
+func TestConditionEventsDeduplicateSameUserFacingFailure(t *testing.T) {
+	recorder := events.NewFakeRecorder(2)
+	resource := &sentryconfigurationv1alpha1.SentryProject{ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "payments", UID: "project-event-dedupe", Generation: 7}}
+	after := []metav1.Condition{
+		{Type: "ProjectReady", Status: metav1.ConditionTrue, Reason: "ProjectPermissionDenied", Message: "Grant Project Read & Write."},
+		{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ProjectPermissionDenied", Message: "Grant Project Read & Write."},
+	}
+
+	emitConditionChanges(recorder, resource, nil, after)
+	if event := <-recorder.Events; event != "Warning ProjectPermissionDenied Grant Project Read & Write." {
+		t.Fatalf("event = %q", event)
+	}
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("duplicate condition emitted event %q", event)
+	default:
+	}
+
+	// A second reconcile can race with the status informer and observe the same
+	// previous conditions. It must not publish the same transition again.
+	emitConditionChanges(recorder, resource, nil, after)
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("racing reconcile emitted duplicate event %q", event)
+	default:
+	}
+}

@@ -108,11 +108,7 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var operatorNamespace string
 	var stateNamespace string
-	var auditNamespace string
 	var managedBy string
-	var auditGCInterval time.Duration
-	var auditRetention time.Duration
-	var auditGCBatch int
 	var enableLeaderElection bool
 	var leaderElectionID string
 	var probeAddr string
@@ -137,18 +133,6 @@ func main() {
 	}
 	flag.StringVar(&stateNamespace, "state-namespace", defaultStateNamespace,
 		"Namespace for protected binding and operation state Secrets.")
-	defaultAuditNamespace := os.Getenv("AUDIT_NAMESPACE")
-	if defaultAuditNamespace == "" {
-		defaultAuditNamespace = defaultOperatorNamespace
-	}
-	flag.StringVar(&auditNamespace, "audit-namespace", defaultAuditNamespace,
-		"Namespace for immutable mutation audit Secrets.")
-	flag.DurationVar(&auditGCInterval, "audit-gc-interval", 10*time.Minute,
-		"Leader-only interval for durable mutation audit retention.")
-	flag.DurationVar(&auditRetention, "audit-retention", 30*24*time.Hour,
-		"Minimum durable mutation audit retention.")
-	flag.IntVar(&auditGCBatch, "audit-gc-batch", 100,
-		"Maximum expired mutation audit records deleted per sweep.")
 	flag.StringVar(&managedBy, "managed-by", "company-sentry-op",
 		"Lowercase human-readable operator alias embedded in external ownership markers.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
@@ -158,14 +142,14 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for a secure metrics server")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
-	if operatorNamespace == "" || stateNamespace == "" || auditNamespace == "" || leaderElectionID == "" || auditGCInterval <= 0 || auditRetention <= 0 || auditGCBatch <= 0 {
-		setupLog.Error(errors.New("invalid manager configuration"), "Namespaces, leader election ID and audit retention settings must be valid")
+	if operatorNamespace == "" || stateNamespace == "" || leaderElectionID == "" {
+		setupLog.Error(errors.New("invalid manager configuration"), "Namespaces and leader election ID must be valid")
 		os.Exit(1)
 	}
 
@@ -253,28 +237,32 @@ func main() {
 	}
 
 	connectionRegistry := connectionruntime.NewRegistry()
-	bindingStore := &binding.Store{Client: mgr.GetClient(), Namespace: stateNamespace}
-	monitorBindingStore := &monitorstate.Store{Client: mgr.GetClient(), Namespace: stateNamespace}
-	outputSecretClient, err := client.New(restConfig, client.Options{
+	uncachedClient, err := client.New(restConfig, client.Options{
 		HTTPClient: mgr.GetHTTPClient(),
 		Scheme:     mgr.GetScheme(),
 		Mapper:     mgr.GetRESTMapper(),
 	})
 	if err != nil {
-		setupLog.Error(err, "Failed to create uncached output Secret client")
+		setupLog.Error(err, "Failed to create uncached protected-state and output Secret client")
 		os.Exit(1)
 	}
-	projectAudit := &audit.KubernetesStore{Client: outputSecretClient, Namespace: auditNamespace, Logger: ctrl.Log.WithName("project-mutation-audit")}
-	if err := mgr.Add(&audit.RetentionJanitor{
-		Store:    &audit.KubernetesStore{Client: outputSecretClient, Namespace: auditNamespace},
-		Interval: auditGCInterval, Retention: auditRetention, Batch: auditGCBatch,
-		OnError: func(err error) {
-			setupLog.Error(err, "Durable mutation audit retention failed")
-		},
-	}); err != nil {
-		setupLog.Error(err, "Failed to add durable mutation audit retention")
+	// Protected records are compare-and-swap state. Reading them through the
+	// informer cache can return an old resourceVersion immediately after a
+	// successful mutation and publish a false transient failure. Use direct API
+	// reads for bindings, journals and monitor state as well as output Secrets.
+	bindingStore := &binding.Store{Client: uncachedClient, Namespace: stateNamespace}
+	monitorBindingStore := &monitorstate.Store{Client: uncachedClient, Namespace: stateNamespace}
+	cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), 30*time.Second)
+	legacyAuditRecords, err := audit.PurgeLegacyRecords(cleanupContext, uncachedClient, stateNamespace)
+	cancelCleanup()
+	if err != nil {
+		setupLog.Error(err, "Failed to remove obsolete per-event audit Secrets")
 		os.Exit(1)
 	}
+	if legacyAuditRecords > 0 {
+		setupLog.Info("Removed obsolete per-event audit Secrets", "count", legacyAuditRecords)
+	}
+	mutationAudit := &audit.LogSink{Logger: ctrl.Log.WithName("mutation-audit")}
 	if err := (&controller.SentryConnectionReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
@@ -298,11 +286,11 @@ func main() {
 		Scheme:        mgr.GetScheme(),
 		Registry:      connectionRegistry,
 		Bindings:      bindingStore,
-		OutputSecrets: outputSecretClient,
+		OutputSecrets: uncachedClient,
 		ManagedBy:     managedBy,
 		Recorder:      mgr.GetEventRecorder("sentryproject-controller"),
 		Metrics:       controllerMetrics,
-		Audit:         projectAudit,
+		Audit:         mutationAudit,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryproject")
 		os.Exit(1)
@@ -310,7 +298,7 @@ func main() {
 	if err := (&controller.SentryCronMonitorReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Registry: connectionRegistry,
 		ProjectBindings: bindingStore, MonitorBindings: monitorBindingStore,
-		Audit:    projectAudit,
+		Audit:    mutationAudit,
 		Recorder: mgr.GetEventRecorder("sentrycronmonitor-controller"), Metrics: controllerMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentrycronmonitor")
@@ -318,8 +306,8 @@ func main() {
 	}
 	if err := (&controller.SentryUptimeMonitorReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Registry: connectionRegistry,
-		ProjectBindings: bindingStore, MonitorBindings: monitorBindingStore, SecretClient: outputSecretClient,
-		Audit:    projectAudit,
+		ProjectBindings: bindingStore, MonitorBindings: monitorBindingStore, SecretClient: uncachedClient,
+		Audit:    mutationAudit,
 		Recorder: mgr.GetEventRecorder("sentryuptimemonitor-controller"), Metrics: controllerMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryuptimemonitor")

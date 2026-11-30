@@ -44,6 +44,7 @@ const (
 	ReasonRevisionFenced         ErrorReason = "RevisionFenced"
 	ReasonRevisionConflict       ErrorReason = "RevisionConflict"
 	ReasonExternalDeleted        ErrorReason = "ExternalDeleted"
+	ReasonPrimaryTeamImmutable   ErrorReason = "PrimaryTeamImmutable"
 	ReasonCreationOutcomeUnknown ErrorReason = "CreationOutcomeUnknown"
 	ReasonDeletionPending        ErrorReason = "DeletionPending"
 	ReasonReleasePending         ErrorReason = "ReleasePending"
@@ -83,6 +84,27 @@ func (e *Error) Unwrap() error { return e.cause }
 func IsReason(err error, reason ErrorReason) bool {
 	var projectErr *Error
 	return errors.As(err, &projectErr) && projectErr.Reason == reason
+}
+
+// definitiveCreateRejection identifies failures that prove Sentry rejected the request or that
+// the request could not be constructed. Timeout, transport, server, and decode failures remain
+// ambiguous because Sentry may have applied the mutation before the response was lost.
+func definitiveCreateRejection(err error) bool {
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Kind {
+	case sentryapi.ErrorInvalid,
+		sentryapi.ErrorUnauthorized,
+		sentryapi.ErrorPermissionDenied,
+		sentryapi.ErrorNotFound,
+		sentryapi.ErrorConflict,
+		sentryapi.ErrorRateLimited:
+		return true
+	default:
+		return false
+	}
 }
 
 // RemoteProject is internal adapter data. Identity never enters public spec or status.
@@ -184,6 +206,9 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) (Result, error) {
 	if input.Connection.Ownership != nil && input.Connection.Ownership.Role == sentryv1alpha1.ConnectionRoleStandby {
 		return e.reconcileStandby(ctx, input, installation)
 	}
+	if err := e.rejectVerifiedOwnerChange(ctx, input); err != nil {
+		return Result{}, err
+	}
 	decision, err = e.preserveBoundOwner(ctx, input, decision)
 	if err != nil {
 		return Result{}, err
@@ -192,6 +217,20 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) (Result, error) {
 		return Result{}, &Error{Reason: ReasonInvalidState, cause: ErrAuditUnavailable}
 	}
 	return e.reconcileManaged(ctx, input, installation, decision)
+}
+
+func (e *Engine) rejectVerifiedOwnerChange(ctx context.Context, input Input) error {
+	record, err := e.Bindings.GetBinding(ctx, string(input.Project.UID))
+	if errors.Is(err, binding.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.Binding.Origin == binding.OriginManaged && record.Binding.ExternalIdentity != "" && record.Binding.PrimaryTeam != "" && record.Binding.PrimaryTeam != input.Project.Spec.Team {
+		return &Error{Reason: ReasonPrimaryTeamImmutable}
+	}
+	return nil
 }
 
 func (e *Engine) reconcileStandby(ctx context.Context, input Input, installation string) (Result, error) {
@@ -307,6 +346,12 @@ func (e *Engine) Delete(ctx context.Context, input Input) (DeletionResult, error
 	}
 	if err != nil {
 		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost, cause: err}
+	}
+	// No external identity means that ownership of a remote project was never
+	// verified. Clean up only the local intent and never hold the Kubernetes
+	// object behind its finalizer in this state.
+	if state.Binding.ExternalIdentity == "" {
+		return e.releaseUnverifiedBinding(ctx, input, state)
 	}
 	if input.Project.Spec.Lifecycle.OnDelete != sentryv1alpha1.OnDeleteDeleteProject && state.Binding.AccessMode == binding.AccessReadOnly {
 		return e.releaseReadOnlyBinding(ctx, input)
@@ -424,10 +469,10 @@ func (e *Engine) recoverMissingBinding(ctx context.Context, input Input, install
 	retain := input.Project.Spec.Lifecycle.OnDelete != sentryv1alpha1.OnDeleteDeleteProject
 	claim, err := e.Bindings.GetClaim(ctx, installation, input.Connection.Organization, input.Project.Name)
 	if errors.Is(err, binding.ErrNotFound) {
-		if retain {
-			return DeletionResult{Complete: true, Retained: true}, nil
-		}
-		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost}
+		// With neither a binding nor a claim there is no authorization to mutate
+		// Sentry. Complete local deletion and conservatively retain any possible
+		// remote object instead of trapping the CR behind a finalizer.
+		return DeletionResult{Complete: true, Retained: true}, nil
 	}
 	if err != nil {
 		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost, cause: err}
@@ -435,6 +480,9 @@ func (e *Engine) recoverMissingBinding(ctx context.Context, input Input, install
 	manager := claim.Claim.Manager
 	if manager.UID != string(input.Project.UID) || manager.Namespace != input.Project.Namespace || manager.Name != input.Project.Name || claim.Claim.Handoff != nil {
 		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost}
+	}
+	if claim.Claim.Retained {
+		return DeletionResult{Complete: true, Retained: true}, nil
 	}
 
 	remoteRetained := false
@@ -453,6 +501,27 @@ func (e *Engine) recoverMissingBinding(ctx context.Context, input Input, install
 		return DeletionResult{}, err
 	}
 	return DeletionResult{Complete: true, Retained: retain || remoteRetained}, nil
+}
+
+func (e *Engine) releaseUnverifiedBinding(ctx context.Context, input Input, state binding.BindingRecord) (DeletionResult, error) {
+	if state.Binding.Project.UID == string(input.Project.UID) {
+		if err := e.Bindings.DeleteBinding(ctx, state); err != nil && !errors.Is(err, binding.ErrNotFound) {
+			return DeletionResult{}, err
+		}
+	}
+	claim, err := e.Bindings.GetClaim(ctx, state.Binding.Installation, state.Binding.Organization, state.Binding.Slug)
+	if errors.Is(err, binding.ErrNotFound) {
+		return DeletionResult{Complete: true, Retained: true}, nil
+	}
+	if err != nil {
+		return DeletionResult{}, err
+	}
+	if claim.Claim.Manager.UID == string(input.Project.UID) && claim.Claim.ExternalIdentity == "" {
+		if err := e.Bindings.DeleteClaim(ctx, claim); err != nil && !errors.Is(err, binding.ErrNotFound) {
+			return DeletionResult{}, err
+		}
+	}
+	return DeletionResult{Complete: true, Retained: true}, nil
 }
 
 func (e *Engine) releaseReadOnlyBinding(ctx context.Context, input Input) (DeletionResult, error) {
@@ -504,42 +573,18 @@ func (e *Engine) releaseManaged(ctx context.Context, input Input, installation s
 	if !matchesRemoteOwnership(remote, marker, regional) {
 		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost}
 	}
-	next := state.Binding
-	next.Pending = &binding.OperationState{Kind: "ReleaseOwnership", Phase: string(sentryapi.OperationSubmitted), DesiredHash: hashValue(state.Binding.ExternalIdentity)}
-	state, err = e.Bindings.UpdateBinding(ctx, state, next)
-	if err != nil {
-		return DeletionResult{}, err
-	}
-	if err := e.recordAudit(ctx, input, audit.ActionUpdate, audit.OutcomeStarted, audit.ReasonJournalSubmitted); err != nil {
-		return DeletionResult{}, err
-	}
-	claim, err = e.Bindings.GetClaim(ctx, installation, input.Connection.Organization, project.Name)
-	if err != nil || claim.Claim.Manager.UID != string(project.UID) || claim.Claim.ExternalIdentity != state.Binding.ExternalIdentity || claim.Claim.Handoff != nil {
-		return DeletionResult{}, &Error{Reason: ReasonOwnershipLost, cause: err}
-	}
-	releaser, ok := e.Adapter.(OwnershipReleaseAdapter)
-	if !ok {
-		return DeletionResult{}, &Error{Reason: ReasonInvalidState, cause: errors.New("project adapter does not support ownership release")}
-	}
-	if err := releaser.ReleaseOwnership(ctx, state.Binding.Organization, state.Binding.Slug); err != nil {
-		if auditErr := e.recordAudit(ctx, input, audit.ActionUpdate, audit.OutcomeFailed, audit.ReasonApply); auditErr != nil {
-			return DeletionResult{}, auditErr
+	if !claim.Claim.Retained {
+		nextClaim := claim.Claim
+		nextClaim.Retained = true
+		claim, err = e.Bindings.UpdateClaim(ctx, claim, nextClaim)
+		if err != nil {
+			return DeletionResult{}, err
 		}
+	}
+	if err := e.Bindings.DeleteBinding(ctx, state); err != nil && !errors.Is(err, binding.ErrNotFound) {
 		return DeletionResult{}, err
 	}
-	remote, err = e.Adapter.GetBySlug(ctx, state.Binding.Organization, state.Binding.Slug)
-	if err != nil || remote.Identity != state.Binding.ExternalIdentity || remote.Marker != nil || remote.RegionalEvidence != nil {
-		if auditErr := e.recordAudit(ctx, input, audit.ActionUpdate, audit.OutcomeFailed, audit.ReasonVerification); auditErr != nil {
-			return DeletionResult{}, auditErr
-		}
-		return DeletionResult{}, &Error{Reason: ReasonReleasePending, cause: err}
-	}
-	if err := e.recordAudit(ctx, input, audit.ActionUpdate, audit.OutcomeSucceeded, audit.ReasonMutationVerified); err != nil {
-		return DeletionResult{}, err
-	}
-	result, err := e.completeDeletion(ctx, state, claim)
-	result.Retained = true
-	return result, err
+	return DeletionResult{Complete: true, Retained: true}, nil
 }
 
 // preserveBoundOwner keeps pre-migration ownership evidence stable after the public connection
@@ -556,7 +601,7 @@ func (e *Engine) preserveBoundOwner(ctx context.Context, input Input, decision p
 	state := record.Binding
 	if state.Project.UID == string(input.Project.UID) && state.Project.Namespace == input.Project.Namespace &&
 		state.Project.Name == input.Project.Name && state.Connection == input.ConnectionName &&
-		state.Organization == input.Connection.Organization && state.Origin == binding.OriginManaged && state.Owner != "" {
+		state.Organization == input.Connection.Organization && state.Origin == binding.OriginManaged && state.Owner != "" && state.ExternalIdentity != "" {
 		decision.Owner = state.Owner
 	}
 	return decision, nil
@@ -608,6 +653,31 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 			if claimErr != nil {
 				return Result{}, claimErr
 			}
+			if claimRecord.Claim.Retained {
+				if claimRecord.Claim.Manager.Namespace != reference.Namespace || claimRecord.Claim.Manager.Name != reference.Name || claimRecord.Claim.Owner != decision.Owner || claimRecord.Claim.ExternalIdentity != preflight.Identity || claimRecord.Claim.Handoff != nil || !matchesRemoteOwnership(preflight, marker, regional) {
+					return Result{}, &Error{Reason: ReasonProjectAlreadyExists}
+				}
+				nextClaim := claimRecord.Claim
+				nextClaim.Manager = reference
+				claimRecord, err = e.Bindings.UpdateClaim(ctx, claimRecord, nextClaim)
+				if err != nil {
+					return Result{}, err
+				}
+				state := newManagedBinding(input, installation, slug, decision.Owner, marker, regional, claimRecord.Name, reference, project.Spec.Team)
+				state.ExternalIdentity = preflight.Identity
+				state.Pending = nil
+				bindingRecord, err = e.Bindings.CreateBinding(ctx, state)
+				if err != nil {
+					return Result{}, err
+				}
+				nextClaim = claimRecord.Claim
+				nextClaim.Retained = false
+				claimRecord, err = e.Bindings.UpdateClaim(ctx, claimRecord, nextClaim)
+				if err != nil {
+					return Result{}, err
+				}
+				return e.handleExistingManaged(ctx, bindingRecord, claimRecord, preflight, reference, marker, regional)
+			}
 			if claimRecord.Claim.Manager.UID != string(project.UID) {
 				return Result{}, &Error{Reason: ReasonOwnershipConflict}
 			}
@@ -641,6 +711,10 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 		state := newManagedBinding(input, installation, slug, decision.Owner, marker, regional, claimRecord.Name, reference, project.Spec.Team)
 		bindingRecord, err = e.Bindings.CreateBinding(ctx, state)
 	}
+	if err != nil {
+		return Result{}, err
+	}
+	bindingRecord, err = e.refreshUnverifiedManagedIntent(ctx, input, installation, decision, bindingRecord, claim, marker, regional, reference)
 	if err != nil {
 		return Result{}, err
 	}
@@ -699,9 +773,10 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 	if bindingRecord.Binding.ExternalIdentity != "" {
 		return Result{}, &Error{Reason: ReasonExternalDeleted}
 	}
-	if claimRecord.Claim.Handoff != nil || (bindingRecord.Binding.Pending != nil && bindingRecord.Binding.Pending.Phase == string(sentryapi.OperationSubmitted)) {
-		return Result{}, &Error{Reason: ReasonCreationOutcomeUnknown}
+	if claimRecord.Claim.Handoff != nil {
+		return Result{}, &Error{Reason: ReasonOwnershipLost}
 	}
+	resumeSubmittedCreate := bindingRecord.Binding.Pending != nil && bindingRecord.Binding.Pending.Phase == string(sentryapi.OperationSubmitted)
 	// Validate the complete Sentry name before moving the durable create intent
 	// to Submitted. FormatManagedName is deterministic and performs no I/O, so a
 	// local validation error must never look like an uncertain external mutation.
@@ -714,13 +789,17 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 	if err != nil || claimRecord.Claim.Manager.UID != string(project.UID) || claimRecord.Claim.Owner != decision.Owner || claimRecord.Claim.Handoff != nil {
 		return Result{}, &Error{Reason: ReasonOwnershipLost, cause: err}
 	}
-	nextBinding := bindingRecord.Binding
-	nextBinding.Pending.Phase = string(sentryapi.OperationSubmitted)
-	bindingRecord, err = e.Bindings.UpdateBinding(ctx, bindingRecord, nextBinding)
-	if err != nil {
-		return Result{}, err
+	auditReason := audit.ReasonResumeRetry
+	if !resumeSubmittedCreate {
+		nextBinding := bindingRecord.Binding
+		nextBinding.Pending.Phase = string(sentryapi.OperationSubmitted)
+		bindingRecord, err = e.Bindings.UpdateBinding(ctx, bindingRecord, nextBinding)
+		if err != nil {
+			return Result{}, err
+		}
+		auditReason = audit.ReasonJournalSubmitted
 	}
-	if err := e.recordAudit(ctx, input, audit.ActionCreate, audit.OutcomeStarted, audit.ReasonJournalSubmitted); err != nil {
+	if err := e.recordAudit(ctx, input, audit.ActionCreate, audit.OutcomeStarted, auditReason); err != nil {
 		return Result{}, err
 	}
 	remote, err = e.Adapter.Create(ctx, CreateRequest{
@@ -734,8 +813,20 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 		RegionalEvidence: regionalEvidence,
 	})
 	if err != nil {
-		if auditErr := e.recordAudit(ctx, input, audit.ActionCreate, audit.OutcomeFailed, audit.ReasonApply); auditErr != nil {
+		auditReason := audit.ReasonApply
+		if sentryapi.IsKind(err, sentryapi.ErrorUnauthorized) || sentryapi.IsKind(err, sentryapi.ErrorPermissionDenied) {
+			auditReason = audit.ReasonAuthorization
+		}
+		if auditErr := e.recordAudit(ctx, input, audit.ActionCreate, audit.OutcomeFailed, auditReason); auditErr != nil {
 			return Result{}, auditErr
+		}
+		if definitiveCreateRejection(err) {
+			next := bindingRecord.Binding
+			next.Pending.Phase = string(sentryapi.OperationPlanned)
+			if _, resetErr := e.Bindings.UpdateBinding(ctx, bindingRecord, next); resetErr != nil {
+				return Result{}, resetErr
+			}
+			return Result{}, err
 		}
 		return Result{}, &Error{Reason: ReasonCreationOutcomeUnknown, cause: err}
 	}
@@ -749,6 +840,36 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 		return Result{}, err
 	}
 	return e.bindVerifiedRemote(ctx, bindingRecord, claimRecord, remote, marker, regional)
+}
+
+func (e *Engine) refreshUnverifiedManagedIntent(ctx context.Context, input Input, installation string, decision policy.Decision, record binding.BindingRecord, desiredClaim binding.ManagerClaim, marker binding.Marker, regional *ownership.Marker, reference binding.ProjectReference) (binding.BindingRecord, error) {
+	state := record.Binding
+	if state.ExternalIdentity != "" || (state.Owner == decision.Owner && state.Marker != nil && state.Marker.Matches(marker) && equalRegionalOwnership(state.RegionalOwnership, regional) && state.Pending != nil && state.Pending.DesiredHash == createHash(input.Connection.Organization, input.Project.Name, input.Project.Spec.Team, marker, regional)) {
+		return record, nil
+	}
+	if state.Project.UID != string(input.Project.UID) || state.Project.Namespace != input.Project.Namespace || state.Project.Name != input.Project.Name ||
+		state.Connection != input.ConnectionName || state.Installation != installation || state.Organization != input.Connection.Organization ||
+		state.Slug != input.Project.Name || state.Origin != binding.OriginManaged || state.AccessMode != binding.AccessManage || state.ManagerUID != string(input.Project.UID) {
+		return binding.BindingRecord{}, &Error{Reason: ReasonOwnershipLost}
+	}
+	_, remoteErr := e.Adapter.GetBySlug(ctx, input.Connection.Organization, input.Project.Name)
+	if remoteErr == nil {
+		return record, nil
+	}
+	if !sentryapi.IsKind(remoteErr, sentryapi.ErrorNotFound) {
+		return binding.BindingRecord{}, remoteErr
+	}
+	claimRecord, err := e.Bindings.GetClaim(ctx, installation, input.Connection.Organization, input.Project.Name)
+	if err != nil || claimRecord.Claim.Manager.UID != string(input.Project.UID) || claimRecord.Claim.ExternalIdentity != "" || claimRecord.Claim.Handoff != nil {
+		return binding.BindingRecord{}, &Error{Reason: ReasonOwnershipLost, cause: err}
+	}
+	desiredClaim.Manager = reference
+	claimRecord, err = e.Bindings.UpdateClaim(ctx, claimRecord, desiredClaim)
+	if err != nil {
+		return binding.BindingRecord{}, err
+	}
+	next := newManagedBinding(input, installation, input.Project.Name, decision.Owner, marker, regional, claimRecord.Name, reference, input.Project.Spec.Team)
+	return e.Bindings.UpdateBinding(ctx, record, next)
 }
 
 func (e *Engine) reconcileManagedName(ctx context.Context, input Input, record binding.BindingRecord, claim binding.ClaimRecord, remote RemoteProject, marker binding.Marker, regionalEvidence *ownership.Evidence) (RemoteProject, error) {
@@ -1052,6 +1173,7 @@ func newManagedBinding(input Input, installation, slug, owner string, marker bin
 		Organization:      input.Connection.Organization,
 		Slug:              slug,
 		Owner:             owner,
+		PrimaryTeam:       team,
 		Origin:            binding.OriginManaged,
 		AccessMode:        binding.AccessManage,
 		Marker:            &marker,
@@ -1079,6 +1201,13 @@ func (e *Engine) handleExistingManaged(ctx context.Context, bindingRecord bindin
 				return Result{}, &Error{Reason: ReasonOwnershipLost}
 			}
 			if _, err := e.Bindings.CompleteHandoff(ctx, claimRecord, reference, bindingRecord.Binding.Slug); err != nil {
+				return Result{}, err
+			}
+		}
+		if claimRecord.Claim.Retained && claimRecord.Claim.Manager == reference {
+			nextClaim := claimRecord.Claim
+			nextClaim.Retained = false
+			if _, err := e.Bindings.UpdateClaim(ctx, claimRecord, nextClaim); err != nil {
 				return Result{}, err
 			}
 		}

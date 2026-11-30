@@ -42,6 +42,15 @@ type Team struct {
 	Slug     string
 }
 
+type TeamMutationError struct {
+	Team   string
+	Action string
+	Err    error
+}
+
+func (e *TeamMutationError) Error() string { return "project team access mutation failed" }
+func (e *TeamMutationError) Unwrap() error { return e.Err }
+
 type Adapter interface {
 	ListTeams(context.Context, string, string) ([]Team, error)
 	GrantTeam(context.Context, string, string, string) error
@@ -121,7 +130,7 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 			return result
 		}
 		if err := e.Adapter.GrantTeam(ctx, input.Organization, input.ProjectSlug, slug); err != nil {
-			result.Err = errors.Join(err, e.mutate(ctx, input, audit.OutcomeFailed, audit.ReasonApply))
+			result.Err = errors.Join(&TeamMutationError{Team: slug, Action: "grant", Err: err}, e.mutate(ctx, input, audit.OutcomeFailed, audit.ReasonApply))
 			return result
 		}
 		observed, err = e.Adapter.ListTeams(ctx, input.Organization, input.ProjectSlug)
@@ -164,7 +173,7 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) Result {
 			return result
 		}
 		if err := e.Adapter.RevokeTeam(ctx, input.Organization, input.ProjectSlug, identity); err != nil {
-			result.Err = errors.Join(err, e.mutate(ctx, input, audit.OutcomeFailed, audit.ReasonApply))
+			result.Err = errors.Join(&TeamMutationError{Team: slug, Action: "revoke", Err: err}, e.mutate(ctx, input, audit.OutcomeFailed, audit.ReasonApply))
 			return result
 		}
 		observed, err = e.Adapter.ListTeams(ctx, input.Organization, input.ProjectSlug)

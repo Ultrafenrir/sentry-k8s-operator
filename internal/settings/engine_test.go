@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	sentryv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
@@ -169,6 +170,36 @@ func TestEngineReconcilesBehaviorSettingsWithOneFreshNarrowPatch(t *testing.T) {
 	}
 }
 
+func TestEngineReconcilesSecretBackedSecuritySettingsWithoutPersistingToken(t *testing.T) {
+	t.Parallel()
+	currentToken, desiredToken := "old-token", "new-token+/="
+	currentHeader, desiredHeader := "X-Old-Token", "X-Sentry-Security"
+	currentVerify, desiredVerify := false, true
+	adapter := &fakeAdapter{state: ProjectState{
+		SecurityToken: &currentToken, SecurityTokenHeader: &currentHeader, VerifySSL: &currentVerify, ETag: `"security-2"`,
+	}}
+	authorizations := 0
+	result := (&Engine{Adapter: adapter}).Reconcile(context.Background(), Input{
+		Organization: "company", ProjectSlug: "checkout", SecurityToken: &desiredToken,
+		Desired: &sentryv1alpha1.ProjectSettings{Security: &sentryv1alpha1.ProjectSecuritySettings{
+			TokenSecretRef: &sentryv1alpha1.SecretKeyReference{Name: sentryv1alpha1.ProjectInputSecretName, Key: "security-token"},
+			TokenHeader:    &desiredHeader, VerifySSL: &desiredVerify,
+		}},
+		Authorize: func(context.Context) error { authorizations++; return nil },
+	})
+	if result.Err() != nil || result.Security.Changed != 3 || authorizations != 1 || adapter.reads != 2 || len(adapter.projectUpdates) != 1 {
+		t.Fatalf("result=%#v authorizations=%d adapter=%#v", result, authorizations, adapter)
+	}
+	update := adapter.projectUpdates[0]
+	if update.etag != `"security-2"` || update.patch.SecurityToken != &desiredToken || update.patch.SecurityTokenHeader != &desiredHeader || update.patch.VerifySSL != &desiredVerify {
+		t.Fatalf("update=%#v", update)
+	}
+	payload, err := json.Marshal(result)
+	if err != nil || strings.Contains(string(payload), desiredToken) {
+		t.Fatalf("public result contains token: %s err=%v", payload, err)
+	}
+}
+
 func TestEngineReconcilesModernFiltersPIIDatasetsAndNotificationDefaults(t *testing.T) {
 	t.Parallel()
 	authorizations := 0
@@ -302,6 +333,10 @@ func TestEngineRejectsDroppedGroupingAndReleaseAutoCreation(t *testing.T) {
 	})
 	if !errors.Is(result.Behavior.Err, ErrVerification) || !errors.Is(result.Grouping.Err, ErrVerification) {
 		t.Fatalf("dropped settings result=%#v", result)
+	}
+	var verificationErr *VerificationError
+	if !errors.As(result.Behavior.Err, &verificationErr) || !reflect.DeepEqual(verificationErr.Fields, []string{"spec.settings.behavior.releaseAutoCreation"}) {
+		t.Fatalf("behavior verification error=%#v", result.Behavior.Err)
 	}
 }
 
@@ -584,6 +619,15 @@ func (a *fakeAdapter) UpdateProjectState(_ context.Context, _, _ string, patch P
 	}
 	if patch.FingerprintingRules != nil && !a.dropGrouping {
 		a.state.FingerprintingRules = patch.FingerprintingRules
+	}
+	if patch.SecurityToken != nil {
+		a.state.SecurityToken = patch.SecurityToken
+	}
+	if patch.SecurityTokenHeader != nil {
+		a.state.SecurityTokenHeader = patch.SecurityTokenHeader
+	}
+	if patch.VerifySSL != nil {
+		a.state.VerifySSL = patch.VerifySSL
 	}
 	return nil
 }

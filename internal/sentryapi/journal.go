@@ -43,3 +43,16 @@ type OperationJournal interface {
 	Load(ctx context.Context, key string) (Operation, bool, error)
 	CompareAndSwap(ctx context.Context, previousRevision int64, next Operation) error
 }
+
+// OperationJournalCleaner is an optional extension used after the remote object
+// associated with a verified create journal has been deleted. Submitted or
+// otherwise uncertain operations must never be removed through this interface.
+type OperationJournalCleaner interface {
+	DeleteOperation(ctx context.Context, key string) error
+}
+
+// OperationJournalPruner removes obsolete verified journals while preserving
+// the explicitly named current intents. Uncertain phases are always retained.
+type OperationJournalPruner interface {
+	PruneVerifiedOperations(ctx context.Context, keyPrefix string, keep []string) error
+}

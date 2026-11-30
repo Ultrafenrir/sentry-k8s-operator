@@ -105,6 +105,64 @@ func (s *Store) CompareAndSwap(ctx context.Context, previousRevision int64, next
 	return s.Client.Update(ctx, replacement)
 }
 
+// DeleteOperation removes only a verified operation journal using a
+// resource-version precondition. It is safe to call repeatedly after the
+// corresponding remote object has been verified absent.
+func (s *Store) DeleteOperation(ctx context.Context, key string) error {
+	name := OperationName(key)
+	secret := &corev1.Secret{}
+	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: s.Namespace, Name: name}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	var operation sentryapi.Operation
+	if err := decodeSecret(secret, recordOperation, &operation); err != nil || validateOperation(operation) != nil || operation.Key != key || operation.Phase != sentryapi.OperationVerified {
+		return ErrInvalidRecord
+	}
+	resourceVersion := secret.ResourceVersion
+	if err := s.Client.Delete(ctx, secret, client.Preconditions{ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// PruneVerifiedOperations removes verified records below one bounded key prefix,
+// except for the current keys supplied by the caller. It also cleans journals
+// left by older operator versions after a successful upgrade.
+func (s *Store) PruneVerifiedOperations(ctx context.Context, keyPrefix string, keep []string) error {
+	if keyPrefix == "" || len(keyPrefix) > 1024 || strings.ContainsAny(keyPrefix, "\r\n\x00") {
+		return ErrInvalidRecord
+	}
+	retained := make(map[string]bool, len(keep))
+	for _, key := range keep {
+		if !strings.HasPrefix(key, keyPrefix) {
+			return ErrInvalidRecord
+		}
+		retained[key] = true
+	}
+	secrets := &corev1.SecretList{}
+	if err := s.Client.List(ctx, secrets, client.InNamespace(s.Namespace), client.MatchingLabels{recordTypeLabel: recordOperation}); err != nil {
+		return err
+	}
+	for index := range secrets.Items {
+		secret := &secrets.Items[index]
+		var operation sentryapi.Operation
+		if err := decodeSecret(secret, recordOperation, &operation); err != nil || validateOperation(operation) != nil {
+			return ErrInvalidRecord
+		}
+		if !strings.HasPrefix(operation.Key, keyPrefix) || retained[operation.Key] || operation.Phase != sentryapi.OperationVerified {
+			continue
+		}
+		resourceVersion := secret.ResourceVersion
+		if err := s.Client.Delete(ctx, secret, client.Preconditions{ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateOperation(operation sentryapi.Operation) error {
 	if operation.Key == "" || len(operation.Key) > 1024 || operation.Kind == "" || len(operation.Kind) > 128 || operation.LocalResource == "" || len(operation.LocalResource) > 512 || strings.ContainsAny(operation.Key+operation.Kind+operation.LocalResource, "\r\n\x00") || operation.Revision <= 0 {
 		return ErrInvalidRecord
@@ -129,7 +187,7 @@ func validOperationTransition(current, next sentryapi.Operation) bool {
 	case sentryapi.OperationPlanned:
 		return next.Phase == sentryapi.OperationPlanned || (next.Phase == sentryapi.OperationSubmitted && next.IdempotencyHash == current.IdempotencyHash)
 	case sentryapi.OperationSubmitted:
-		return (next.Phase == sentryapi.OperationVerified || next.Phase == sentryapi.OperationFailed) && next.IdempotencyHash == current.IdempotencyHash
+		return ((next.Phase == sentryapi.OperationVerified || next.Phase == sentryapi.OperationFailed) && next.IdempotencyHash == current.IdempotencyHash) || next.Phase == sentryapi.OperationPlanned
 	case sentryapi.OperationVerified, sentryapi.OperationFailed:
 		return next.Phase == sentryapi.OperationPlanned
 	default:
@@ -406,6 +464,9 @@ func validateBinding(binding ProjectBinding) error {
 		if binding.Owner == "" || binding.Marker == nil || binding.Marker.Origin != "managed" || binding.Marker.Owner != binding.Owner {
 			return ErrInvalidRecord
 		}
+		if binding.PrimaryTeam != "" && len(validation.IsDNS1123Label(binding.PrimaryTeam)) != 0 {
+			return ErrInvalidRecord
+		}
 		if binding.AccessMode == AccessManage && (binding.ManagerUID == "" || binding.ClaimName == "") {
 			return ErrInvalidRecord
 		}
@@ -418,7 +479,7 @@ func validateBinding(binding ProjectBinding) error {
 		if binding.RegionalOwnership != nil && (binding.RegionalOwnership.Region == "" || binding.RegionalOwnership.Revision <= 0 || binding.RegionalOwnership.Owner != binding.Owner || binding.RegionalOwnership.Installation != binding.Marker.ManagedBy) {
 			return ErrInvalidRecord
 		}
-	} else if binding.Origin != OriginExternal || binding.AccessMode != AccessReadOnly || binding.Owner != "" || binding.ManagerUID != "" || binding.Marker != nil || binding.ClaimName != "" {
+	} else if binding.Origin != OriginExternal || binding.AccessMode != AccessReadOnly || binding.Owner != "" || binding.PrimaryTeam != "" || binding.ManagerUID != "" || binding.Marker != nil || binding.ClaimName != "" {
 		return ErrInvalidRecord
 	}
 	if err := validateAlertBindings(binding); err != nil {
@@ -576,6 +637,9 @@ func ValidNotificationTargetKey(value string) bool {
 
 func validateClaim(claim ManagerClaim) error {
 	if claim.Version != CurrentVersion || claim.Installation == "" || claim.Organization == "" || claim.Slug == "" || claim.Owner == "" || claim.Manager.UID == "" || claim.Manager.Name == "" || claim.Manager.Namespace == "" {
+		return ErrInvalidRecord
+	}
+	if claim.Retained && (claim.ExternalIdentity == "" || claim.Handoff != nil) {
 		return ErrInvalidRecord
 	}
 	return nil

@@ -196,15 +196,15 @@ func (e *Engine) createOne(ctx context.Context, input Input, key string, desired
 		return binding.CodeMappingBinding{}, err
 	}
 	if found {
-		if operation.IdempotencyHash != hash {
-			return binding.CodeMappingBinding{}, ErrRecoveryPending
-		}
 		fresh, err := e.Adapter.ListMappings(ctx, input.Organization)
 		if err != nil {
 			return binding.CodeMappingBinding{}, err
 		}
 		mappings = fresh
 		if verify() {
+			if operation.IdempotencyHash != hash {
+				return binding.CodeMappingBinding{}, ErrOwnershipLost
+			}
 			if operation.Phase == sentryapi.OperationPlanned {
 				return binding.CodeMappingBinding{}, ErrOwnershipLost
 			}
@@ -218,8 +218,22 @@ func (e *Engine) createOne(ctx context.Context, input Input, key string, desired
 			}
 			return newBinding(observed, desired), nil
 		}
-		if operation.Phase != sentryapi.OperationPlanned {
+		if operation.Phase == sentryapi.OperationSubmitted {
 			return binding.CodeMappingBinding{}, ErrRecoveryPending
+		}
+		// A missing current binding means an earlier explicit removal completed and
+		// was persisted. Reuse the bounded journal for a later re-add instead of
+		// accumulating a new Secret or trapping the alias behind a Verified record.
+		// Planned is also safe to replace because no external mutation was submitted.
+		if operation.Phase != sentryapi.OperationPlanned || operation.IdempotencyHash != hash {
+			next := operation
+			next.IdempotencyHash = hash
+			next.Phase = sentryapi.OperationPlanned
+			next.Revision++
+			if err := e.Journal.CompareAndSwap(ctx, operation.Revision, next); err != nil {
+				return binding.CodeMappingBinding{}, err
+			}
+			operation = next
 		}
 	} else {
 		if len(exactMappings(mappings, request)) != 0 {
@@ -363,9 +377,6 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 		return current, err
 	}
 	if found {
-		if operation.IdempotencyHash != hash {
-			return current, ErrRecoveryPending
-		}
 		fresh, err := e.Adapter.ListCodeowners(ctx, input.Organization, input.ProjectSlug)
 		if err != nil {
 			return current, err
@@ -376,6 +387,9 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 			}
 		}
 		if len(exact) == 1 && exact[0].Raw == source.Raw && operation.Phase != sentryapi.OperationPlanned {
+			if operation.IdempotencyHash != hash {
+				return current, ErrOwnershipLost
+			}
 			if operation.Phase != sentryapi.OperationVerified {
 				completed := operation
 				completed.Phase = sentryapi.OperationVerified
@@ -387,8 +401,18 @@ func (e *Engine) reconcileCodeowners(ctx context.Context, input Input, key strin
 			current.CodeownersIdentity, current.CodeownersContentHash = exact[0].Identity, contentHash
 			return current, nil
 		}
-		if operation.Phase != sentryapi.OperationPlanned {
+		if operation.Phase == sentryapi.OperationSubmitted {
 			return current, ErrRecoveryPending
+		}
+		if operation.Phase != sentryapi.OperationPlanned || operation.IdempotencyHash != hash {
+			next := operation
+			next.IdempotencyHash = hash
+			next.Phase = sentryapi.OperationPlanned
+			next.Revision++
+			if err := e.Journal.CompareAndSwap(ctx, operation.Revision, next); err != nil {
+				return current, err
+			}
+			operation = next
 		}
 	} else {
 		operation = sentryapi.Operation{Key: operationKey, Kind: "CreateCodeowners", LocalResource: input.ProjectSlug + "/" + key, IdempotencyHash: hash, Phase: sentryapi.OperationPlanned, Revision: 1}

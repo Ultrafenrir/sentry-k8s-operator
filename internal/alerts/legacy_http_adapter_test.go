@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
@@ -193,8 +194,52 @@ func TestLegacyHTTPAdapterRendersTypedIssueAndChangeMetricRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	metricPayload := metricValue.(legacyMetricPayload)
-	if metricPayload.QueryType != 1 || metricPayload.Dataset != "transactions" || metricPayload.Aggregate != "p95(transaction.duration)" || metricPayload.ComparisonDelta != 604800 || len(metricPayload.Triggers) != 2 || metricPayload.Triggers[1].Actions[0].Severity != "warning" {
+	if metricPayload.QueryType != 1 || metricPayload.Dataset != "transactions" || metricPayload.Aggregate != "p95(transaction.duration)" || metricPayload.ComparisonDelta != 604800 || len(metricPayload.Triggers) != 2 || metricPayload.Triggers[1].Actions[0].Priority != "warning" {
 		t.Fatalf("metric payload=%#v", metricPayload)
+	}
+}
+
+func TestLegacyIssueFiltersUseSentry24FieldShapes(t *testing.T) {
+	t.Parallel()
+	filters, err := legacyIssueFilters(&IssueDesired{Filters: []IssueFilterDesired{
+		{Type: "age", Operator: "gte", Value: "10"},
+		{Type: "assignment", Operator: "eq", Value: "unassigned"},
+		{Type: "category", Operator: "eq", Value: "error"},
+		{Type: "frequency", Operator: "gte", Value: "5"},
+		{Type: "event-attribute", Operator: "contains", Key: "message", Value: "timeout"},
+		{Type: "tag", Operator: "neq", Key: "environment", Value: "production"},
+		{Type: "latest-release", Operator: "eq", Value: "true"},
+		{Type: "level", Operator: "lte", Value: "warning"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := []map[string]any{
+		{"comparison_type": "older", "value": 10, "time": "minute"},
+		{"targetType": "Unassigned"},
+		{"value": "1"},
+		{"value": 5},
+		{"match": "co", "attribute": "message", "value": "timeout"},
+		{"match": "ne", "key": "environment", "value": "production"},
+		{},
+		{"match": "lte", "level": "30"},
+	}
+	for index, expected := range checks {
+		for key, value := range expected {
+			if !reflect.DeepEqual(filters[index][key], value) {
+				t.Fatalf("filter[%d][%s]=%#v, want %#v; payload=%#v", index, key, filters[index][key], value, filters[index])
+			}
+		}
+	}
+}
+
+func TestLegacyIssueIntervalsUseSentry24Choices(t *testing.T) {
+	t.Parallel()
+	expected := map[int32]string{1: "1m", 5: "5m", 10: "10m", 15: "15m", 30: "30m", 60: "1h", 1440: "1d", 10080: "1w"}
+	for minutes, want := range expected {
+		if got := legacyInterval(minutes); got != want {
+			t.Fatalf("legacyInterval(%d)=%q, want %q", minutes, got, want)
+		}
 	}
 }
 

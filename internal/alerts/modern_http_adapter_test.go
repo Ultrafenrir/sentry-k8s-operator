@@ -155,6 +155,30 @@ func TestModernHTTPAdapterRendersUserCountAggregate(t *testing.T) {
 	}
 }
 
+func TestModernCountedIssueKeysValidateAndFormatOwnedNames(t *testing.T) {
+	t.Parallel()
+
+	adapter := &ModernHTTPAdapter{Client: &sentryapi.Client{}}
+	marker := binding.Marker{Origin: "managed", Owner: "sko-live", ManagedBy: "acceptance"}
+	for _, test := range []struct {
+		key     string
+		trigger Trigger
+		window  int32
+		count   float64
+	}{
+		{key: "trigger-event-count", trigger: TriggerEventCount, window: 5, count: 10},
+		{key: "trigger-user-count", trigger: TriggerUserCount, window: 15, count: 4},
+	} {
+		desired := Desired{Trigger: test.trigger, Issue: &IssueDesired{Triggers: []IssueTriggerDesired{{Type: test.trigger, WindowMinutes: test.window, Threshold: test.count}}}, Enabled: true, Actions: []ActionDesired{{EmailTarget: "team", EmailTeam: "sko-live"}}}
+		if err := adapter.validate(ModernMetricIssueAdapter, "destination-transition", test.key, desired); err != nil {
+			t.Fatalf("validate %s: %v", test.key, err)
+		}
+		if _, err := formatModernName("destination-transition", test.key, strings.Repeat("a", 64), marker); err != nil {
+			t.Fatalf("format %s: %v", test.key, err)
+		}
+	}
+}
+
 func TestModernPayloadRendersTypedIssueAndDynamicMetric(t *testing.T) {
 	t.Parallel()
 	adapter := &ModernHTTPAdapter{Client: &sentryapi.Client{}, Destinations: map[string]binding.DestinationBinding{
@@ -162,18 +186,32 @@ func TestModernPayloadRendersTypedIssueAndDynamicMetric(t *testing.T) {
 	}}
 	issue := Desired{
 		Issue:   &IssueDesired{TriggerMatch: "any", FilterMatch: "all", Triggers: []IssueTriggerDesired{{Type: TriggerFirstSeen}, {Type: TriggerResolved}}, Filters: []IssueFilterDesired{{Type: "priority", Operator: "gte", Value: "high"}}},
-		Actions: []ActionDesired{{Destination: "page", PagerDutySeverity: "critical"}}, Enabled: true, ThrottleMinutes: 10,
+		Actions: []ActionDesired{{Destination: "page", PagerDutySeverity: "critical"}, {Status: "resolved", EmailTarget: "suggested-assignees"}}, Enabled: true, ThrottleMinutes: 10,
 	}
 	workflow, err := adapter.workflowPayload(context.Background(), "company", "issue", issue, []string{"4"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(workflow.Triggers.Conditions) != 2 || workflow.Config["frequency"] != int32(10) || len(workflow.ActionFilters) != 1 || workflow.ActionFilters[0].Actions[0].Data["priority"] != "critical" || !reflect.DeepEqual(workflow.DetectorIDs, []string{"4"}) {
+	if len(workflow.Triggers.Conditions) != 2 || workflow.Config["frequency"] != int32(10) || len(workflow.ActionFilters) != 2 || workflow.ActionFilters[0].Actions[0].Data["priority"] != "critical" || workflow.ActionFilters[1].LogicType != "any-short" || workflow.ActionFilters[1].Conditions[1].Type != "issue_resolution_change" || workflow.ActionFilters[1].Conditions[1].Comparison != 1 || !reflect.DeepEqual(workflow.DetectorIDs, []string{"4"}) {
 		t.Fatalf("workflow=%#v", workflow)
 	}
 	metric := Desired{Metric: &MetricDesired{Preset: "logs", IntervalMinutes: 5, Detection: DetectionDesired{Kind: "dynamic", Responsiveness: "high", AnomalyDirection: "both"}}, Enabled: true}
 	detector := detectorPayload("logs", "101", metric)
 	if detector.DataSources[0].QueryType != 1 || detector.DataSources[0].Dataset != "events_analytics_platform" || detector.DataSources[0].Aggregate != "count(message)" || len(detector.ConditionGroup.Conditions) != 1 || detector.ConditionGroup.Conditions[0].Type != "anomaly_detection" || detector.Config["detectionType"] != "dynamic" {
+		t.Fatalf("detector=%#v", detector)
+	}
+}
+
+func TestModernPayloadRendersCrashFreeQueryType(t *testing.T) {
+	t.Parallel()
+
+	desired := Desired{Metric: &MetricDesired{
+		Preset:          "crash-free-sessions",
+		IntervalMinutes: 30,
+		Detection:       DetectionDesired{Kind: "static", Direction: "below", High: 99.5},
+	}, Enabled: true}
+	detector := detectorPayload("crash-free-sessions", "101", desired)
+	if detector.DataSources[0].QueryType != 2 || detector.DataSources[0].Dataset != "metrics" || detector.DataSources[0].Aggregate != "percentage(sessions_crashed, sessions) AS _crash_rate_alert_aggregate" {
 		t.Fatalf("detector=%#v", detector)
 	}
 }

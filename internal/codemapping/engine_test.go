@@ -67,6 +67,16 @@ func TestEngineOwnsMappingAndImportedCodeownersLifecycle(t *testing.T) {
 	if len(deleted.Bindings) != 0 || adapter.codeownersDeletes != 1 || adapter.mappingDeletes != 1 {
 		t.Fatalf("deleted=%#v adapter=%#v", deleted, adapter)
 	}
+
+	input.Current = deleted.Bindings
+	input.Desired = testInput(input.Authorize).Desired
+	readded := engine.Reconcile(context.Background(), input)
+	if err := readded.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if readded.Bindings["checkout"].ExternalIdentity == "" || adapter.mappingCreates != 2 || len(journal.values) != 2 {
+		t.Fatalf("readded=%#v adapter=%#v journals=%#v", readded, adapter, journal.values)
+	}
 }
 
 func TestEngineRecoversLostMappingCreateAndRejectsUnjournaledExactTuple(t *testing.T) {

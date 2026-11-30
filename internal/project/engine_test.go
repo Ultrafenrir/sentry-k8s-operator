@@ -686,6 +686,86 @@ func TestLostPOSTResponseIsRecoveredByMarkerWithoutSecondPOST(t *testing.T) {
 	}
 }
 
+func TestDefinitiveCreateRejectionIsActionableAndRetryable(t *testing.T) {
+	t.Parallel()
+
+	engine, adapter, store := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	adapter.createErr = &sentryapi.APIError{
+		Kind:       sentryapi.ErrorPermissionDenied,
+		StatusCode: 403,
+		Operation:  "create-project",
+	}
+	_, err := engine.Reconcile(context.Background(), input)
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) || apiErr.Kind != sentryapi.ErrorPermissionDenied || IsReason(err, ReasonCreationOutcomeUnknown) {
+		t.Fatalf("create rejection = %v, want preserved permission error", err)
+	}
+	record, getErr := store.GetBinding(context.Background(), "uid-one")
+	if getErr != nil || record.Binding.Pending == nil || record.Binding.Pending.Phase != string(sentryapi.OperationPlanned) {
+		t.Fatalf("rejected create intent = %#v, %v", record.Binding.Pending, getErr)
+	}
+
+	adapter.createErr = nil
+	result, err := engine.Reconcile(context.Background(), input)
+	if err != nil || result.Origin != binding.OriginManaged || result.AccessMode != binding.AccessManage {
+		t.Fatalf("retry after permission repair = %#v, %v", result, err)
+	}
+	if adapter.createCalls != 2 {
+		t.Fatalf("create calls = %d, want one rejected request and one repaired retry", adapter.createCalls)
+	}
+	if got := engine.Audit.(*fakeAudit).outcomes(); !equalStrings(got, []string{"started/JournalSubmitted", "failed/AuthorizationDenied", "started/JournalSubmitted", "succeeded/MutationVerified"}) {
+		t.Fatalf("unexpected create rejection audit: %v", got)
+	}
+}
+
+func TestRejectedCreateAllowsPrimaryTeamCorrection(t *testing.T) {
+	t.Parallel()
+
+	engine, adapter, store := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	input.Project.Spec.Team = "missing-team"
+	adapter.createErr = &sentryapi.APIError{Kind: sentryapi.ErrorNotFound, StatusCode: 404, Operation: "create-project"}
+	if _, err := engine.Reconcile(context.Background(), input); !sentryapi.IsKind(err, sentryapi.ErrorNotFound) {
+		t.Fatalf("missing team rejection = %v", err)
+	}
+
+	input.Project.Generation++
+	input.Project.Spec.Team = "payments"
+	adapter.createErr = nil
+	result, err := engine.Reconcile(context.Background(), input)
+	if err != nil || result.Origin != binding.OriginManaged || result.AccessMode != binding.AccessManage {
+		t.Fatalf("corrected team result = %#v, %v", result, err)
+	}
+	if adapter.lastCreate.Team != "payments" || adapter.lastCreate.Marker.Owner != "payments" {
+		t.Fatalf("corrected create request = %#v", adapter.lastCreate)
+	}
+	claim, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout")
+	if err != nil || claim.Claim.Owner != "payments" || claim.Claim.Manager.Generation != input.Project.Generation {
+		t.Fatalf("corrected claim = %#v, %v", claim.Claim, err)
+	}
+}
+
+func TestVerifiedProjectRejectsPrimaryTeamChangeButStillDeletes(t *testing.T) {
+	t.Parallel()
+
+	engine, adapter, _ := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	if _, err := engine.Reconcile(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	input.Project.Generation++
+	input.Project.Spec.Team = "missing-team"
+	if _, err := engine.Reconcile(context.Background(), input); !IsReason(err, ReasonPrimaryTeamImmutable) {
+		t.Fatalf("verified team change error = %v", err)
+	}
+	input.Project.Spec.Lifecycle.OnDelete = sentryv1alpha1.OnDeleteDeleteProject
+	result, err := engine.Delete(context.Background(), input)
+	if err != nil || !result.Complete || result.Retained || adapter.deleteCalls != 1 {
+		t.Fatalf("delete after invalid team change = %#v err=%v calls=%d", result, err, adapter.deleteCalls)
+	}
+}
+
 func TestAuditFailureBeforeCreateBlocksPOSTAndKeepsSubmittedIntent(t *testing.T) {
 	engine, adapter, store := testEngine(t)
 	engine.Audit = &fakeAudit{failAt: 1}
@@ -719,7 +799,7 @@ func TestAuditFailureAfterCreateResponseRecoversWithoutSecondPOST(t *testing.T) 
 	}
 }
 
-func TestSubmittedCreateWithoutRecoverableObjectDoesNotRetry(t *testing.T) {
+func TestSubmittedCreateWithoutRecoverableObjectRetriesSafely(t *testing.T) {
 	t.Parallel()
 
 	engine, adapter, _ := testEngine(t)
@@ -729,11 +809,15 @@ func TestSubmittedCreateWithoutRecoverableObjectDoesNotRetry(t *testing.T) {
 		t.Fatalf("first unknown outcome = %v", err)
 	}
 	adapter.dropCreate = false
-	if _, err := engine.Reconcile(context.Background(), input); !IsReason(err, ReasonCreationOutcomeUnknown) {
-		t.Fatalf("second unknown outcome = %v", err)
+	result, err := engine.Reconcile(context.Background(), input)
+	if err != nil || result.Origin != binding.OriginManaged {
+		t.Fatalf("retry result = %#v, %v", result, err)
 	}
-	if adapter.createCalls != 1 {
-		t.Fatalf("unknown create outcome was retried: %d POSTs", adapter.createCalls)
+	if adapter.createCalls != 2 {
+		t.Fatalf("unknown create outcome made %d POSTs, want one safe retry", adapter.createCalls)
+	}
+	if got := engine.Audit.(*fakeAudit).outcomes(); !equalStrings(got, []string{"started/JournalSubmitted", "failed/ApplyFailed", "started/ResumeRetry", "succeeded/MutationVerified"}) {
+		t.Fatalf("unexpected safe retry audit: %v", got)
 	}
 }
 
@@ -906,24 +990,26 @@ func TestRetainAndReadOnlyNeverDeleteExternalProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := engine.Delete(context.Background(), managed)
-	if err != nil || !result.Complete || !result.Retained || adapter.deleteCalls != 0 || adapter.releaseCalls != 1 {
+	if err != nil || !result.Complete || !result.Retained || adapter.deleteCalls != 0 || adapter.releaseCalls != 0 {
 		t.Fatalf("Retain result=%#v delete=%d release=%d err=%v", result, adapter.deleteCalls, adapter.releaseCalls, err)
 	}
 	if _, err := store.GetBinding(context.Background(), "uid-one"); err != binding.ErrNotFound {
 		t.Fatalf("binding remains after Retain release: %v", err)
 	}
-	if _, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout"); err != binding.ErrNotFound {
-		t.Fatalf("claim remains after Retain release: %v", err)
+	claim, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout")
+	if err != nil || !claim.Claim.Retained || claim.Claim.ExternalIdentity == "" {
+		t.Fatalf("minimal retained reservation = %#v, %v", claim, err)
 	}
-	if remote := adapter.projects["checkout"]; remote.Marker != nil || remote.RegionalEvidence != nil {
-		t.Fatalf("remote ownership evidence remains after Retain release: %#v", remote)
+	if remote := adapter.projects["checkout"]; remote.Marker == nil {
+		t.Fatalf("remote reclaim evidence was removed after Retain: %#v", remote)
 	}
 
 	adapter.projects["shared"] = RemoteProject{Identity: "shared-id", Slug: "shared"}
 	reader := useInput("reader", "reader-uid", "payments", "shared")
 	reader.Project.Spec.Lifecycle.OnDelete = sentryv1alpha1.OnDeleteDeleteProject
-	if _, err := engine.Delete(context.Background(), reader); !IsReason(err, ReasonOwnershipLost) {
-		t.Fatalf("read-only DeleteProject error = %v", err)
+	readerResult, err := engine.Delete(context.Background(), reader)
+	if err != nil || !readerResult.Complete || !readerResult.Retained {
+		t.Fatalf("unverified read-only deletion result = %#v, %v", readerResult, err)
 	}
 	if adapter.deleteCalls != 0 {
 		t.Fatalf("read-only project issued DELETE: %d", adapter.deleteCalls)
@@ -972,54 +1058,91 @@ func TestRetainCompletesWhenManagedCreateNeverEstablishedProtectedState(t *testi
 	}
 }
 
-func TestRetainRecoversLostReleaseResponseWithoutSecondMutation(t *testing.T) {
+func TestDeleteProjectReleasesUnverifiedCreateWithoutRemoteMutation(t *testing.T) {
+	t.Parallel()
+
 	engine, adapter, store := testEngine(t)
 	input := managedInput("checkout", "uid-one", "payments")
-	if _, err := engine.Reconcile(context.Background(), input); err != nil {
-		t.Fatal(err)
+	input.Project.Spec.Lifecycle.OnDelete = sentryv1alpha1.OnDeleteDeleteProject
+	adapter.createErr = &sentryapi.APIError{Kind: sentryapi.ErrorPermissionDenied, StatusCode: 403, Operation: "create-project"}
+	if _, err := engine.Reconcile(context.Background(), input); !sentryapi.IsKind(err, sentryapi.ErrorPermissionDenied) {
+		t.Fatalf("create rejection = %v", err)
 	}
-	adapter.loseReleaseResponse = true
-	if _, err := engine.Delete(context.Background(), input); !sentryapi.IsKind(err, sentryapi.ErrorTimeout) || adapter.releaseCalls != 1 {
-		t.Fatalf("lost release response error=%v calls=%d", err, adapter.releaseCalls)
-	}
-	adapter.loseReleaseResponse = false
+
 	result, err := engine.Delete(context.Background(), input)
-	if err != nil || !result.Complete || !result.Retained || adapter.releaseCalls != 1 {
-		t.Fatalf("release recovery result=%#v err=%v calls=%d", result, err, adapter.releaseCalls)
+	if err != nil || !result.Complete || !result.Retained {
+		t.Fatalf("unverified deletion result=%#v err=%v", result, err)
 	}
-	if _, err := store.GetBinding(context.Background(), "uid-one"); err != binding.ErrNotFound {
-		t.Fatalf("binding remains after release recovery: %v", err)
+	if adapter.deleteCalls != 0 {
+		t.Fatalf("unverified project issued remote DELETE: %d", adapter.deleteCalls)
+	}
+	if _, err := store.GetBinding(context.Background(), "uid-one"); !errors.Is(err, binding.ErrNotFound) {
+		t.Fatalf("unverified binding remains: %v", err)
+	}
+	if _, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout"); !errors.Is(err, binding.ErrNotFound) {
+		t.Fatalf("unverified claim remains: %v", err)
 	}
 }
 
-func TestRetainRecoversClaimDeleteFailureAfterBindingDelete(t *testing.T) {
+func TestRetainRecreateReclaimsExactProjectWithRejectPolicy(t *testing.T) {
 	engine, adapter, store := testEngine(t)
 	input := managedInput("checkout", "uid-one", "payments")
 	if _, err := engine.Reconcile(context.Background(), input); err != nil {
 		t.Fatal(err)
 	}
+	remoteIdentity := adapter.projects["checkout"].Identity
+	if result, err := engine.Delete(context.Background(), input); err != nil || !result.Complete || !result.Retained {
+		t.Fatalf("retain result=%#v error=%v", result, err)
+	}
+	foreign := managedInput("checkout", "uid-foreign", "payments")
+	foreign.Project.Namespace = "other-namespace"
+	if _, err := engine.Reconcile(context.Background(), foreign); !IsReason(err, ReasonProjectAlreadyExists) {
+		t.Fatalf("foreign namespace reclaim error = %v", err)
+	}
+	replacement := adapter.projects["checkout"]
+	replacement.Identity = "replacement-id"
+	adapter.projects["checkout"] = replacement
+	recreated := managedInput("checkout", "uid-two", "payments")
+	if _, err := engine.Reconcile(context.Background(), recreated); !IsReason(err, ReasonProjectAlreadyExists) {
+		t.Fatalf("replacement identity reclaim error = %v", err)
+	}
+	replacement.Identity = remoteIdentity
+	adapter.projects["checkout"] = replacement
+	result, err := engine.Reconcile(context.Background(), recreated)
+	if err != nil || result.Origin != binding.OriginManaged || result.AccessMode != binding.AccessManage {
+		t.Fatalf("recreated result=%#v error=%v", result, err)
+	}
+	if adapter.projects["checkout"].Identity != remoteIdentity || adapter.releaseCalls != 0 || adapter.deleteCalls != 0 {
+		t.Fatalf("remote identity changed or was mutated incorrectly: %#v release=%d delete=%d", adapter.projects["checkout"], adapter.releaseCalls, adapter.deleteCalls)
+	}
+	if _, err := store.GetBinding(context.Background(), "uid-two"); err != nil {
+		t.Fatalf("new UID binding missing: %v", err)
+	}
 	claim, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout")
-	if err != nil {
+	if err != nil || claim.Claim.Retained || claim.Claim.Manager.UID != "uid-two" {
+		t.Fatalf("reclaimed manager claim = %#v, %v", claim, err)
+	}
+}
+
+func TestRetainDeletionIsIdempotentAfterBindingCleanup(t *testing.T) {
+	engine, _, store := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	if _, err := engine.Reconcile(context.Background(), input); err != nil {
 		t.Fatal(err)
 	}
-	store.Client = &failOnceDeleteClient{Client: store.Client, name: claim.Name}
-
-	if _, err := engine.Delete(context.Background(), input); err == nil || adapter.releaseCalls != 1 {
-		t.Fatalf("first delete error=%v releaseCalls=%d", err, adapter.releaseCalls)
+	if result, err := engine.Delete(context.Background(), input); err != nil || !result.Complete || !result.Retained {
+		t.Fatalf("first retain result=%#v error=%v", result, err)
 	}
 	if _, err := store.GetBinding(context.Background(), "uid-one"); !errors.Is(err, binding.ErrNotFound) {
-		t.Fatalf("binding remains after first cleanup: %v", err)
+		t.Fatalf("binding remains after retain cleanup: %v", err)
 	}
-	if _, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout"); err != nil {
-		t.Fatalf("claim should remain after injected failure: %v", err)
-	}
-
 	result, err := engine.Delete(context.Background(), input)
-	if err != nil || !result.Complete || !result.Retained || adapter.releaseCalls != 1 {
-		t.Fatalf("recovered result=%#v err=%v releaseCalls=%d", result, err, adapter.releaseCalls)
+	if err != nil || !result.Complete || !result.Retained {
+		t.Fatalf("idempotent retain result=%#v error=%v", result, err)
 	}
-	if _, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout"); !errors.Is(err, binding.ErrNotFound) {
-		t.Fatalf("claim remains after recovery: %v", err)
+	claim, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout")
+	if err != nil || !claim.Claim.Retained {
+		t.Fatalf("retained reservation missing: %#v, %v", claim, err)
 	}
 }
 
@@ -1103,6 +1226,7 @@ type fakeAdapter struct {
 	getCalls            int
 	createCalls         int
 	lastCreate          CreateRequest
+	createErr           error
 	loseCreateResponse  bool
 	dropCreate          bool
 	deleteCalls         int
@@ -1174,6 +1298,9 @@ func (a *fakeAdapter) Create(_ context.Context, request CreateRequest) (RemotePr
 	defer a.mu.Unlock()
 	a.createCalls++
 	a.lastCreate = request
+	if a.createErr != nil {
+		return RemoteProject{}, a.createErr
+	}
 	if a.dropCreate {
 		return RemoteProject{}, &sentryapi.APIError{Kind: sentryapi.ErrorTimeout, Operation: "create-project"}
 	}

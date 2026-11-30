@@ -191,12 +191,12 @@ type ConnectionIntegrations struct {
 
 // AlertCompatibilityProfile is an explicit platform assertion about the target Sentry
 // alert API. The operator never infers this safety boundary from an unstable version route.
-// +kubebuilder:validation:Enum=legacy-24.7.1;modern-26.10.1
+// +kubebuilder:validation:Enum="24.7.1";"26.10.1"
 type AlertCompatibilityProfile string
 
 const (
-	AlertCompatibilityLegacy24 AlertCompatibilityProfile = "legacy-24.7.1"
-	AlertCompatibilityModern26 AlertCompatibilityProfile = "modern-26.10.1"
+	AlertCompatibilitySentry24 AlertCompatibilityProfile = "24.7.1"
+	AlertCompatibilitySentry26 AlertCompatibilityProfile = "26.10.1"
 )
 
 // ConnectionCompatibility pins version-sensitive API families selected by the platform

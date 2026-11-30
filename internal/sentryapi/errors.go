@@ -26,6 +26,10 @@ import (
 // ErrorKind is a stable, body-free classification for Sentry API failures.
 type ErrorKind string
 
+// TransportCause is a bounded, secret-free classification of failures that
+// occur before Sentry returns an HTTP response.
+type TransportCause string
+
 const (
 	ErrorInvalid          ErrorKind = "Invalid"
 	ErrorUnauthorized     ErrorKind = "Unauthorized"
@@ -37,16 +41,22 @@ const (
 	ErrorTimeout          ErrorKind = "Timeout"
 	ErrorTransport        ErrorKind = "TransportError"
 	ErrorDecode           ErrorKind = "DecodeError"
+
+	TransportCauseUnknown        TransportCause = "Unknown"
+	TransportCauseDNS            TransportCause = "DNS"
+	TransportCauseTLSCertificate TransportCause = "TLSCertificate"
+	TransportCauseTLSHandshake   TransportCause = "TLSHandshake"
 )
 
 // APIError intentionally excludes response bodies, tokens, DSNs, and complete URLs.
 type APIError struct {
-	Kind       ErrorKind
-	StatusCode int
-	RetryAfter time.Duration
-	RequestID  string
-	Operation  string
-	underlying error
+	Kind           ErrorKind
+	StatusCode     int
+	RetryAfter     time.Duration
+	RequestID      string
+	Operation      string
+	TransportCause TransportCause
+	underlying     error
 }
 
 func (e *APIError) Error() string {

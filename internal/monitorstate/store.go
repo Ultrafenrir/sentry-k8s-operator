@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -55,6 +56,10 @@ type Binding struct {
 	ExternalIdentity string    `json:"externalIdentity"`
 	RemoteName       string    `json:"remoteName"`
 	DesiredHash      string    `json:"desiredHash"`
+	// DeletionObservedAt starts the stability window during which the exact
+	// remote identity must remain absent or pending deletion before the local
+	// finalizer and protected identity are released.
+	DeletionObservedAt string `json:"deletionObservedAt,omitempty"`
 }
 
 type Record struct {
@@ -134,6 +139,11 @@ func validate(state Binding) error {
 	digest, err := hex.DecodeString(state.DesiredHash)
 	if err != nil || len(digest) != sha256.Size {
 		return ErrInvalid
+	}
+	if state.DeletionObservedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, state.DeletionObservedAt); err != nil {
+			return ErrInvalid
+		}
 	}
 	return nil
 }

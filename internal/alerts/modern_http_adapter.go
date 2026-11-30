@@ -203,12 +203,22 @@ func (a *ModernHTTPAdapter) Ensure(ctx context.Context, adapter, organization, p
 	if err != nil {
 		return Observed{}, err
 	}
-	if desired.Issue != nil {
-		return a.ensureIssue(ctx, adapter, organization, projectSlug, name, desired)
+	workflowName := name
+	if desired.Issue == nil {
+		workflowName, err = formatModernName(projectSlug, key, modernWorkflowHash(desired), marker)
+		if err != nil {
+			return Observed{}, err
+		}
 	}
-	workflowName, err := formatModernName(projectSlug, key, modernWorkflowHash(desired), marker)
-	if err != nil {
-		return Observed{}, err
+	if err := a.cleanupSuperseded(ctx, organization, projectSlug, key, marker, name, workflowName, desired.Issue != nil); err != nil {
+		return Observed{}, fmt.Errorf("cleanup superseded modern alert %q: %w", key, err)
+	}
+	if desired.Issue != nil {
+		observed, ensureErr := a.ensureIssue(ctx, adapter, organization, projectSlug, name, desired)
+		if ensureErr != nil {
+			return Observed{}, fmt.Errorf("ensure modern issue workflow %q: %w", key, ensureErr)
+		}
+		return observed, nil
 	}
 	detectors, err := a.findDetectorsByName(ctx, organization, projectSlug, name)
 	if err != nil {
@@ -281,6 +291,40 @@ func (a *ModernHTTPAdapter) Ensure(ctx context.Context, adapter, organization, p
 	return observed, nil
 }
 
+func (a *ModernHTTPAdapter) cleanupSuperseded(ctx context.Context, organization, projectSlug, key string, marker binding.Marker, detectorName, workflowName string, issue bool) error {
+	detectorPath := organizationPath(organization) + "detectors/?project=" + url.QueryEscape(projectSlug) + "&type=metric_issue"
+	detectors, err := sentryapi.CollectPages[modernDetectorResponse](ctx, a.Client, detectorPath, "list-modern-detectors-for-superseded-cleanup")
+	if err != nil {
+		return err
+	}
+	for _, detector := range detectors {
+		parsed, owned := parseModernName(detector.Name)
+		if !owned || parsed.Project != projectSlug || parsed.Key != key || parsed.Marker != marker || detector.Name == detectorName {
+			continue
+		}
+		if err := a.deleteOne(ctx, organization, "detectors", detector.ID); err != nil {
+			return err
+		}
+	}
+	workflows, err := sentryapi.CollectPages[modernWorkflowResponse](ctx, a.Client, organizationPath(organization)+"workflows/", "list-modern-workflows-for-superseded-cleanup")
+	if err != nil {
+		return err
+	}
+	for _, workflow := range workflows {
+		parsed, owned := parseModernName(workflow.Name)
+		if !owned || parsed.Project != projectSlug || parsed.Key != key || parsed.Marker != marker || workflow.Name == workflowName {
+			continue
+		}
+		if !issue && len(workflow.DetectorIDs) != 0 {
+			continue
+		}
+		if err := a.deleteOne(ctx, organization, "workflows", workflow.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *ModernHTTPAdapter) probeDynamicCapability(ctx context.Context) error {
 	var response struct {
 		Models []string `json:"models"`
@@ -295,11 +339,11 @@ func (a *ModernHTTPAdapter) probeDynamicCapability(ctx context.Context) error {
 func (a *ModernHTTPAdapter) ensureIssue(ctx context.Context, adapter, organization, projectSlug, name string, desired Desired) (Observed, error) {
 	detector, err := a.findIssueStream(ctx, organization, projectSlug)
 	if err != nil {
-		return Observed{}, err
+		return Observed{}, fmt.Errorf("find project issue-stream detector: %w", err)
 	}
 	workflows, err := a.findWorkflowsByName(ctx, organization, name)
 	if err != nil {
-		return Observed{}, err
+		return Observed{}, fmt.Errorf("list exact owned issue workflow: %w", err)
 	}
 	if len(workflows) > 1 {
 		return Observed{}, ErrModernInvalidState
@@ -314,7 +358,7 @@ func (a *ModernHTTPAdapter) ensureIssue(ctx context.Context, adapter, organizati
 		}
 	}
 	if err != nil {
-		return Observed{}, err
+		return Observed{}, fmt.Errorf("create or attach issue workflow: %w", err)
 	}
 	identity := modernIdentity{Detector: detector.ID, Workflow: workflow.ID, SharedDetector: true}
 	if workflow.Enabled != desired.Enabled {
@@ -328,10 +372,10 @@ func (a *ModernHTTPAdapter) ensureIssue(ctx context.Context, adapter, organizati
 	}
 	observed, found, err := a.Observe(ctx, adapter, organization, projectSlug, encoded)
 	if err != nil || !found {
-		return Observed{}, errors.Join(ErrModernInvalidState, err)
+		return Observed{}, fmt.Errorf("observe created issue workflow pair: %w", errors.Join(ErrModernInvalidState, err))
 	}
 	if err := a.verifyIssue(ctx, organization, projectSlug, identity, name, desired); err != nil {
-		return Observed{}, err
+		return Observed{}, fmt.Errorf("verify created issue workflow pair: %w", err)
 	}
 	return observed, nil
 }
@@ -542,11 +586,23 @@ func (a *ModernHTTPAdapter) validate(adapter, projectSlug, key string, desired D
 	metric := desired.Metric != nil
 	issue := desired.Issue != nil
 	_, compatibilityMetric := metricAggregate(desired.Trigger)
-	if a.Client == nil || adapter != ModernMetricIssueAdapter || !dnsLabel(projectSlug) || !dnsLabel(key) || (!metric && !issue && !compatibilityMetric) {
-		return ErrModernInvalidState
+	if a.Client == nil {
+		return fmt.Errorf("modern API client is not configured: %w", ErrModernInvalidState)
 	}
-	if compatibilityMetric && !metric && (desired.WindowMinutes < 1 || desired.WindowMinutes > 1440 || desired.Threshold <= 0) {
-		return ErrModernInvalidState
+	if adapter != ModernMetricIssueAdapter {
+		return fmt.Errorf("selected adapter %q is not %q: %w", adapter, ModernMetricIssueAdapter, ErrModernInvalidState)
+	}
+	if !dnsLabel(projectSlug) {
+		return fmt.Errorf("project slug %q is not a DNS label: %w", projectSlug, ErrModernInvalidState)
+	}
+	if !dnsLabel(key) {
+		return fmt.Errorf("alert key %q is not a DNS label: %w", key, ErrModernInvalidState)
+	}
+	if !metric && !issue && !compatibilityMetric {
+		return fmt.Errorf("alert %q has neither issue nor metric desired state: %w", key, ErrModernInvalidState)
+	}
+	if compatibilityMetric && !metric && !issue && (desired.WindowMinutes < 1 || desired.WindowMinutes > 1440 || desired.Threshold <= 0) {
+		return fmt.Errorf("compatibility alert %q requires windowMinutes 1..1440 and threshold above zero: %w", key, ErrModernInvalidState)
 	}
 	for _, name := range destinationReferences(desired) {
 		if _, err := a.destinationAction(name, ""); err != nil {
@@ -624,6 +680,11 @@ func (a *ModernHTTPAdapter) detectorPayloadContext(ctx context.Context, organiza
 	}
 	if dataset == "events_analytics_platform" {
 		payload.DataSources[0].QueryType = 1
+	} else if dataset == "metrics" {
+		// Sentry's metrics dataset is reserved for crash-free alerts and must
+		// use SnubaQuery.Type.CRASH_RATE. Type ERROR (zero) is valid only for
+		// the events dataset and Sentry rejects that mismatch with HTTP 400.
+		payload.DataSources[0].QueryType = 2
 	}
 	if desired.OwnerTeam != "" {
 		teamID, err := a.resolveTeamID(ctx, organization, desired.OwnerTeam)

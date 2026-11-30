@@ -14,6 +14,7 @@ import (
 
 	sentryv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitor"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
 )
 
 func TestResolveMonitorProjectRequiresCurrentProjectReadyCondition(t *testing.T) {
@@ -97,10 +98,38 @@ func TestMonitorDeletionPendingRequiresPinnedIdentity(t *testing.T) {
 	}
 }
 
+func TestMonitorDeletionEvidenceRequiresPinnedObjectAbsentOrPending(t *testing.T) {
+	t.Parallel()
+	cron := monitor.CronRemote{Identity: "10", Slug: "managed", Status: "active"}
+	if verified, err := cronDeletionEvidence([]monitor.CronRemote{cron}, "10", "managed"); err != nil || verified {
+		t.Fatalf("active Cron evidence = %t, %v", verified, err)
+	}
+	cron.Status = "pending_deletion"
+	if verified, err := cronDeletionEvidence([]monitor.CronRemote{cron}, "10", "managed"); err != nil || !verified {
+		t.Fatalf("pending Cron evidence = %t, %v", verified, err)
+	}
+	if verified, err := cronDeletionEvidence(nil, "10", "managed"); err != nil || !verified {
+		t.Fatalf("absent Cron evidence = %t, %v", verified, err)
+	}
+	cron.Slug = "foreign"
+	if _, err := cronDeletionEvidence([]monitor.CronRemote{cron}, "10", "managed"); !errors.Is(err, monitorstate.ErrInvalid) {
+		t.Fatalf("foreign Cron evidence error = %v", err)
+	}
+
+	uptime := monitor.UptimeRemote{Identity: "20", Name: "managed", Status: "active"}
+	if verified, err := uptimeDeletionEvidence([]monitor.UptimeRemote{uptime}, "20", "managed"); err != nil || verified {
+		t.Fatalf("active Uptime evidence = %t, %v", verified, err)
+	}
+	uptime.Status = "pending_deletion"
+	if verified, err := uptimeDeletionEvidence([]monitor.UptimeRemote{uptime}, "20", "managed"); err != nil || !verified {
+		t.Fatalf("pending Uptime evidence = %t, %v", verified, err)
+	}
+}
+
 func TestCronMonitorExternalURLMatchesCompatibilityProfile(t *testing.T) {
 	t.Parallel()
-	legacy := &sentryv1alpha1.ConnectionCompatibility{Alerts: sentryv1alpha1.AlertCompatibilityLegacy24}
-	modern := &sentryv1alpha1.ConnectionCompatibility{Alerts: sentryv1alpha1.AlertCompatibilityModern26}
+	legacy := &sentryv1alpha1.ConnectionCompatibility{Alerts: sentryv1alpha1.AlertCompatibilitySentry24}
+	modern := &sentryv1alpha1.ConnectionCompatibility{Alerts: sentryv1alpha1.AlertCompatibilitySentry26}
 	if got := cronMonitorExternalURL("https://sentry.example/", "company", "checkout", "settlement", legacy); got != "https://sentry.example/organizations/company/crons/checkout/settlement/" {
 		t.Fatalf("legacy URL = %q", got)
 	}

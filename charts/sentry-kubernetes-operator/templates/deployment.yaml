@@ -34,7 +34,6 @@ spec:
             - --leader-election-id={{ include "sentry-kubernetes-operator.fullname" . }}
             - --health-probe-bind-address=:8081
             - --state-namespace={{ .Release.Namespace }}
-            - --audit-namespace={{ .Release.Namespace }}
             - --managed-by={{ include "sentry-kubernetes-operator.fullname" . }}
           env:
             - name: POD_NAMESPACE

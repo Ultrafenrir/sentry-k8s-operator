@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -64,9 +65,10 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	started := time.Now()
 	connection := &sentryconfigurationv1alpha1.SentryConnection{}
 	resourceFound := false
+	var readyBefore *metav1.Condition
 	defer func() {
 		r.Metrics.ObserveReconcile(controllerConnection, reconcileResult, reconcileErr, time.Since(started))
-		logConnectionReconcile(logf.FromContext(ctx), req, connection, resourceFound, r.Registry, reconcileResult, reconcileErr)
+		logConnectionReconcile(logf.FromContext(ctx), req, connection, resourceFound, readyBefore, r.Registry, reconcileResult, reconcileErr)
 	}()
 	if err := r.Get(ctx, req.NamespacedName, connection); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -78,6 +80,7 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 	resourceFound = true
+	readyBefore = copyCondition(meta.FindStatusCondition(connection.Status.Conditions, "Ready"))
 	if r.Registry == nil || r.OperatorNamespace == "" {
 		return ctrl.Result{}, fmt.Errorf("connection runtime is not configured")
 	}
@@ -91,14 +94,20 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	inputs, err := connectionruntime.LoadSecretInputs(ctx, r.Client, r.OperatorNamespace, connection.Spec)
 	if err != nil {
-		if statusErr := r.setCredentialCondition(ctx, connection, metav1.ConditionFalse, "SecretInputInvalid", "One or more referenced Secret inputs are unavailable or invalid."); statusErr != nil {
+		message := "One or more referenced Secret inputs are unavailable or invalid."
+		var secretErr *connectionruntime.SecretInputError
+		if errors.As(err, &secretErr) {
+			message = fmt.Sprintf("The %s Secret %q key %q could not be loaded from operator namespace %q. Create the Secret/key or correct the reference.", secretErr.Input, secretErr.Name, secretErr.Key, r.OperatorNamespace)
+		}
+		if statusErr := r.setCredentialCondition(ctx, connection, metav1.ConditionFalse, "SecretInputInvalid", message); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{RequeueAfter: jitterDuration(30 * time.Second)}, nil
 	}
 	apiClient, _, err := r.Registry.Apply(connection.Name, connection.Spec.URL, inputs)
 	if err != nil {
-		if statusErr := r.setCredentialCondition(ctx, connection, metav1.ConditionFalse, "ClientConfigurationInvalid", "The HTTPS client configuration is invalid."); statusErr != nil {
+		reason, message := clientConfigurationFailure(connection, r.OperatorNamespace)
+		if statusErr := r.setCredentialCondition(ctx, connection, metav1.ConditionFalse, reason, message); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{RequeueAfter: jitterDuration(30 * time.Second)}, nil
@@ -110,13 +119,6 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	organization, err := probe(ctx, apiClient, connection.Spec.Organization)
 	if err != nil {
 		failure := classifyConnectionProbeFailure(err, connection.Spec.Organization)
-		logf.FromContext(ctx).Error(errors.New("Sentry organization probe failed"), "SentryConnection cannot verify the configured organization",
-			"connection", connection.Name,
-			"organization", connection.Spec.Organization,
-			"reason", failure.readyReason,
-			"errorKind", failure.errorKind,
-			"httpStatus", failure.httpStatus,
-		)
 		if statusErr := r.setProbeFailureConditions(ctx, connection, failure); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -126,6 +128,13 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: jitterDuration(5 * time.Minute)}, nil
+}
+
+func clientConfigurationFailure(connection *sentryconfigurationv1alpha1.SentryConnection, operatorNamespace string) (string, string) {
+	if ref := connection.Spec.Credentials.CABundleSecretRef; ref != nil {
+		return "CABundleInvalid", fmt.Sprintf("The CA bundle Secret %q key %q in operator namespace %q contains no usable PEM CA certificate. Replace that key with the issuing CA certificate in PEM format.", ref.Name, ref.Key, operatorNamespace)
+	}
+	return "ClientConfigurationInvalid", "The HTTPS client configuration is invalid. Verify spec.url and spec.transport."
 }
 
 type connectionProbeFailure struct {
@@ -183,7 +192,17 @@ func classifyConnectionProbeFailure(err error, organization string) connectionPr
 		failure.readyReason = "SentryTimeout"
 		failure.readyMessage = "The Sentry organization probe timed out. Verify network reachability and the configured client timeout."
 	case sentryapi.ErrorTransport:
-		// Keep the default transport diagnosis.
+		switch apiErr.TransportCause {
+		case sentryapi.TransportCauseTLSCertificate:
+			failure.readyReason = "TLSCertificateRejected"
+			failure.readyMessage = "TLS certificate validation failed. Verify the Sentry certificate hostname and validity, or configure spec.transport.caBundleSecretRef with the issuing CA."
+		case sentryapi.TransportCauseTLSHandshake:
+			failure.readyReason = "TLSHandshakeFailed"
+			failure.readyMessage = "TLS negotiation with Sentry failed. Verify that spec.url uses the correct HTTPS scheme and port and that the server supports TLS."
+		case sentryapi.TransportCauseDNS:
+			failure.readyReason = "SentryDNSFailure"
+			failure.readyMessage = "The Sentry hostname could not be resolved. Verify the hostname in spec.url and cluster DNS."
+		}
 	case sentryapi.ErrorDecode:
 		failure.readyReason = "InvalidSentryResponse"
 		failure.readyMessage = "Sentry returned a successful response that did not identify the configured organization. Verify spec.url and compatibility with the Sentry API."
@@ -222,7 +241,7 @@ func (r *SentryConnectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("connection runtime and operator namespace are required")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sentryconfigurationv1alpha1.SentryConnection{}).
+		For(&sentryconfigurationv1alpha1.SentryConnection{}, builder.WithPredicates(primaryResourcePredicate())).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.connectionsForSecret)).
 		Named("sentryconnection").
 		Complete(r)

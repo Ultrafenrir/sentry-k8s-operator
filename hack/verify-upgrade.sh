@@ -115,7 +115,7 @@ helm --kube-context "${CONTEXT}" install "${RELEASE}" \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.name=sentry-api-token \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.key=token \
 	--set-string sentryConnection.spec.projectManagement.unmanagedProjects=Reject \
-	--set-string sentryConnection.spec.compatibility.alerts=modern-26.10.1 \
+	--set-string sentryConnection.spec.compatibility.alerts=26.10.1 \
 	--set sentryConnection.spec.transport.allowInsecureHTTP=true \
 	--wait --timeout 5m
 
@@ -164,7 +164,7 @@ helm --kube-context "${CONTEXT}" upgrade "${RELEASE}" \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.name=sentry-api-token \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.key=token \
 	--set-string sentryConnection.spec.projectManagement.unmanagedProjects=Reject \
-	--set-string sentryConnection.spec.compatibility.alerts=modern-26.10.1 \
+	--set-string sentryConnection.spec.compatibility.alerts=26.10.1 \
 	--set sentryConnection.spec.transport.allowInsecureHTTP=true \
 	--wait --timeout 5m
 assert_fixture upgraded

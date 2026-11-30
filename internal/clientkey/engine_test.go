@@ -32,7 +32,8 @@ import (
 func TestEngineCreatesUpdatesAndDeletesOnlyPinnedKey(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
-	engine := &Engine{Adapter: adapter, Journal: newFakeJournal()}
+	journal := newFakeJournal()
+	engine := &Engine{Adapter: adapter, Journal: journal}
 	input := testInput()
 	input.Desired["ingest"] = Desired{Active: true, RateLimit: &RateLimit{Count: 1000, Window: 60}, RotationRevision: 1}
 
@@ -62,12 +63,16 @@ func TestEngineCreatesUpdatesAndDeletesOnlyPinnedKey(t *testing.T) {
 	if err := deleted.Err(); err != nil || len(deleted.Bindings) != 0 || adapter.deleteCalls != 1 {
 		t.Fatalf("deleted=%#v calls=%d err=%v", deleted.Bindings, adapter.deleteCalls, deleted.Err())
 	}
+	if len(journal.items) != 0 {
+		t.Fatalf("verified create journals remain after deletion: %#v", journal.items)
+	}
 }
 
 func TestEngineReconcilesBoundedLoaderOptions(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
-	engine := &Engine{Adapter: adapter, Journal: newFakeJournal()}
+	journal := newFakeJournal()
+	engine := &Engine{Adapter: adapter, Journal: journal}
 	input := testInput()
 	on := true
 	off := false
@@ -122,7 +127,8 @@ func TestEngineRecoversLostCreateWithoutSecondPost(t *testing.T) {
 func TestEngineStagesRotationUntilCutoverConfirmation(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
-	engine := &Engine{Adapter: adapter, Journal: newFakeJournal()}
+	journal := newFakeJournal()
+	engine := &Engine{Adapter: adapter, Journal: journal}
 	input := testInput()
 	input.Desired["ingest"] = Desired{Active: true, RotationRevision: 1}
 	initial := engine.Reconcile(context.Background(), input)
@@ -148,6 +154,9 @@ func TestEngineStagesRotationUntilCutoverConfirmation(t *testing.T) {
 	}
 	if _, found := adapter.items[oldIdentity]; found {
 		t.Fatal("old key remains after confirmed cutover")
+	}
+	if len(journal.items) != 1 {
+		t.Fatalf("rotation journals=%#v, want only current revision", journal.items)
 	}
 }
 
@@ -289,6 +298,31 @@ func (f *fakeJournal) CompareAndSwap(_ context.Context, previousRevision int64, 
 		return errors.New("stale journal update")
 	}
 	f.items[next.Key] = next
+	return nil
+}
+
+func (f *fakeJournal) DeleteOperation(_ context.Context, key string) error {
+	operation, found := f.items[key]
+	if !found {
+		return nil
+	}
+	if operation.Phase != sentryapi.OperationVerified {
+		return errors.New("refusing to delete uncertain journal")
+	}
+	delete(f.items, key)
+	return nil
+}
+
+func (f *fakeJournal) PruneVerifiedOperations(_ context.Context, prefix string, keep []string) error {
+	retained := make(map[string]bool, len(keep))
+	for _, key := range keep {
+		retained[key] = true
+	}
+	for key, operation := range f.items {
+		if strings.HasPrefix(key, prefix) && !retained[key] && operation.Phase == sentryapi.OperationVerified {
+			delete(f.items, key)
+		}
+	}
 	return nil
 }
 

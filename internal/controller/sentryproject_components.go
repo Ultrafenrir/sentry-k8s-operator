@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"sort"
@@ -57,7 +58,20 @@ func dsnCondition(applicable bool, externalNameChanged bool, err error) (metav1.
 		if errors.Is(err, dsn.ErrPinnedKeyLost) {
 			return metav1.ConditionFalse, "DSNKeyRevoked", "The output Secret was removed after the pinned client key was proven missing or inactive."
 		}
-		return metav1.ConditionFalse, reasonForError(err), "DSN reconciliation is safely blocked; an existing working Secret was preserved unless revoke was proven."
+		reason := reasonForError(err)
+		messages := map[string]string{
+			"DSNKeyAmbiguous":      "More than one active Sentry client key matches DSN selection. Set spec.existingClientKey.name to one exact readable key name.",
+			"DSNKeyNotFound":       "The selected Sentry client key does not exist or is inactive. Correct spec.existingClientKey.name or restore the key.",
+			"DSNKeyNameInvalid":    "Sentry returned an empty or unsafe client-key name. Rename the key in Sentry before retrying DSN publication.",
+			"DSNInvalid":           "Sentry returned a public DSN that is missing, contains secret material, or is incompatible with the connection transport policy.",
+			"DSNSecretConflict":    "The namespace sentry-dsn Secret has an incompatible Kubernetes Secret type. Restore it to Opaque or remove it and retry.",
+			"AuthorizationChanged": "The project, connection, binding, or manager claim changed before the sentry-dsn write. Re-read the current resource status and retry the intended generation.",
+		}
+		message := messages[reason]
+		if message == "" {
+			message = "DSN publication failed with reason " + reason + "; the existing verified output was left unchanged."
+		}
+		return metav1.ConditionFalse, reason, message
 	}
 	if externalNameChanged {
 		return metav1.ConditionTrue, "ExternalNameChanged", "The pinned client key was renamed in Sentry; its verified identity and output Secret remain current."
@@ -76,10 +90,11 @@ func clientKeysCondition(applicable bool, result clientkeyruntime.Result, err er
 				ready++
 			}
 		}
+		failures := clientKeyFailureSummary(result.Statuses, err)
 		if ready > 0 {
-			return metav1.ConditionFalse, "ClientKeysPartiallyApplied", "At least one managed client key failed; independently verified keys were preserved."
+			return metav1.ConditionFalse, "ClientKeysPartiallyApplied", "Failed managed client keys: " + failures + ". Independently verified keys were preserved."
 		}
-		return metav1.ConditionFalse, reasonForError(err), "Managed client keys could not be safely reconciled; protected identities were preserved."
+		return metav1.ConditionFalse, reasonForError(err), "Failed managed client keys: " + failures + ". Correct the named key specification or restore its protected Sentry object."
 	}
 	for _, status := range result.Statuses {
 		if status.State == clientkeyruntime.StateRotationPending {
@@ -100,10 +115,11 @@ func symbolSourcesCondition(applicable bool, result symbolsourceruntime.Result, 
 				ready++
 			}
 		}
+		failures := symbolSourceFailureSummary(result.Statuses, err)
 		if ready > 0 {
-			return metav1.ConditionFalse, "SymbolSourcesPartiallyApplied", "At least one custom symbol source failed; independently verified sources were preserved."
+			return metav1.ConditionFalse, "SymbolSourcesPartiallyApplied", "Failed custom symbol sources: " + failures + ". Independently verified sources were preserved."
 		}
-		return metav1.ConditionFalse, reasonForError(err), "Custom symbol sources could not be safely reconciled; protected identities were preserved."
+		return metav1.ConditionFalse, reasonForError(err), "Failed custom symbol sources: " + failures + ". Correct the named source input or restore its protected Sentry object."
 	}
 	return metav1.ConditionTrue, "SymbolSourcesReady", "All managed custom symbol sources match the requested lifecycle state."
 }
@@ -119,10 +135,11 @@ func codeMappingsCondition(applicable bool, result codemappingruntime.Result, er
 				ready++
 			}
 		}
+		failures := codeMappingFailureSummary(result.Statuses, err)
 		if ready > 0 {
-			return metav1.ConditionFalse, "CodeMappingsPartiallyApplied", "At least one code mapping failed; independently verified mappings were preserved."
+			return metav1.ConditionFalse, "CodeMappingsPartiallyApplied", "Failed code mappings: " + failures + ". Independently verified mappings were preserved."
 		}
-		return metav1.ConditionFalse, reasonForError(err), "Repository code mappings could not be safely reconciled; protected identities were preserved."
+		return metav1.ConditionFalse, reasonForError(err), "Failed code mappings: " + failures + ". Correct the named integration/repository alias or restore its protected Sentry object."
 	}
 	return metav1.ConditionTrue, "CodeMappingsReady", "All managed repository code mappings and requested CODEOWNERS imports match desired state."
 }
@@ -132,7 +149,18 @@ func settingsCondition(applicable bool, result settingsruntime.Result, err error
 		return metav1.ConditionUnknown, "NotApplicable", "No typed project settings are managed."
 	}
 	if err != nil {
-		failed := make([]string, 0, 6)
+		var inputErr *projectSecretInputError
+		if errors.As(err, &inputErr) {
+			return metav1.ConditionFalse, "ProjectInputUnavailable", fmt.Sprintf("Security token input Secret %s/%s key %q is missing, empty, or unreadable.", inputErr.Namespace, inputErr.Name, inputErr.Key)
+		}
+		if errors.Is(err, settingsruntime.ErrInvalidSecurityToken) {
+			return metav1.ConditionFalse, "SecurityTokenInvalid", "The security token value must contain 1-255 characters accepted by Sentry: letters, digits, whitespace, or - + / =. Update the referenced sentry-project-inputs key."
+		}
+		var verificationErr *settingsruntime.VerificationError
+		if errors.As(err, &verificationErr) {
+			return metav1.ConditionFalse, "SettingsVerificationFailed", "Sentry accepted the settings update but did not return the requested values for: " + strings.Join(verificationErr.Fields, ", ") + ". The operator will retry without changing independently verified settings."
+		}
+		failed := make([]string, 0, 7)
 		for _, component := range []struct {
 			name  string
 			state settingsruntime.Component
@@ -143,15 +171,16 @@ func settingsCondition(applicable bool, result settingsruntime.Result, err error
 			{name: "grouping", state: result.Grouping},
 			{name: "symbolication", state: result.Symbolication},
 			{name: "notifications", state: result.Notifications},
+			{name: "security", state: result.Security},
 		} {
 			if component.state.Managed && component.state.Err != nil {
 				failed = append(failed, component.name)
 			}
 		}
 		if len(failed) == 0 {
-			failed = append(failed, "unknown")
+			failed = append(failed, "settings")
 		}
-		if (result.Filters.Managed && result.Filters.Err == nil) || (result.PII.Managed && result.PII.Err == nil) || (result.Behavior.Managed && result.Behavior.Err == nil) || (result.Grouping.Managed && result.Grouping.Err == nil) || (result.Symbolication.Managed && result.Symbolication.Err == nil) || (result.Notifications.Managed && result.Notifications.Err == nil) {
+		if (result.Filters.Managed && result.Filters.Err == nil) || (result.PII.Managed && result.PII.Err == nil) || (result.Behavior.Managed && result.Behavior.Err == nil) || (result.Grouping.Managed && result.Grouping.Err == nil) || (result.Symbolication.Managed && result.Symbolication.Err == nil) || (result.Notifications.Managed && result.Notifications.Err == nil) || (result.Security.Managed && result.Security.Err == nil) {
 			return metav1.ConditionFalse, "SettingsPartiallyApplied", "Failed settings components: " + strings.Join(failed, ", ") + "; independently verified components were preserved."
 		}
 		return metav1.ConditionFalse, reasonForError(err), "Failed settings components: " + strings.Join(failed, ", ") + "."
@@ -164,16 +193,38 @@ func issueOwnershipCondition(applicable bool, err error) (metav1.ConditionStatus
 		return metav1.ConditionUnknown, "NotApplicable", "No issue ownership configuration is managed."
 	}
 	if err != nil {
-		return metav1.ConditionFalse, reasonForError(err), "Issue ownership configuration could not be safely reconciled."
+		var teamErr *issueOwnershipTeamUnavailableError
+		if errors.As(err, &teamErr) {
+			return metav1.ConditionFalse, "IssueOwnershipTeamUnavailable", fmt.Sprintf("Issue ownership rule team %q is unavailable because Sentry could not grant that team project access. Correct spec.grantAccess.teams and the referenced ownership rule team.", teamErr.Team)
+		}
+		return metav1.ConditionFalse, reasonForError(err), "Issue ownership configuration does not match the requested state. Inspect the reason and the referenced teams before retrying."
 	}
 	return metav1.ConditionTrue, "IssueOwnershipReady", "Team-only issue ownership rules and assignment behavior match the requested state."
 }
+
+type issueOwnershipTeamUnavailableError struct {
+	Team string
+	Err  error
+}
+
+func (e *issueOwnershipTeamUnavailableError) Error() string {
+	return "issue ownership team is unavailable"
+}
+func (e *issueOwnershipTeamUnavailableError) Unwrap() error { return e.Err }
 
 func projectAccessCondition(applicable bool, err error) (metav1.ConditionStatus, string, string) {
 	if !applicable {
 		return metav1.ConditionUnknown, "NotApplicable", "No additional project team access is managed."
 	}
 	if err != nil {
+		var teamErr *projectaccessruntime.TeamMutationError
+		if errors.As(err, &teamErr) {
+			action := "granted access to"
+			if teamErr.Action == "revoke" {
+				action = "removed from"
+			}
+			return metav1.ConditionFalse, reasonForError(err), fmt.Sprintf("Sentry team %q could not be %s the project. Verify the team slug, Team Read, and Project Read & Write permissions.", teamErr.Team, action)
+		}
 		return metav1.ConditionFalse, reasonForError(err), "Additional project team access could not be fully reconciled."
 	}
 	return metav1.ConditionTrue, "GrantAccessReady", "All requested additional teams have project access."
@@ -187,7 +238,7 @@ func destinationCondition(applicable bool, result destination.Result, err error)
 		if result.RevokeOnly {
 			return metav1.ConditionFalse, "DestinationAccessRevoked", "Destination access was revoked; only protected cleanup state remains."
 		}
-		return metav1.ConditionFalse, reasonForError(err), "One or more destinations could not be safely resolved; pinned identities were preserved."
+		return metav1.ConditionFalse, reasonForError(err), "Unresolved notification targets: " + destinationFailureSummary(result.Statuses) + ". Pinned identities were preserved."
 	}
 	for _, status := range result.Statuses {
 		if status.State == destination.StateCleanupPending {
@@ -209,11 +260,131 @@ func alertCondition(applicable bool, result alertsruntime.Result, err error) (me
 			}
 		}
 		if ready > 0 {
-			return metav1.ConditionFalse, "AlertsPartiallyApplied", "At least one alert failed; independently verified alerts were preserved."
+			return metav1.ConditionFalse, "AlertsPartiallyApplied", "Failed alerts: " + alertFailureSummary(result.Statuses) + ". Independently verified alerts were preserved."
 		}
-		return metav1.ConditionFalse, "AlertsNotReady", "Alerts could not be safely reconciled; protected identities were preserved."
+		return metav1.ConditionFalse, "AlertsNotReady", "Failed alerts: " + alertFailureSummary(result.Statuses) + ". Protected identities were preserved."
 	}
 	return metav1.ConditionTrue, "AlertsReady", "All managed alerts match the requested state."
+}
+
+func destinationFailureSummary(statuses map[string]destination.Status) string {
+	failures := make([]string, 0, len(statuses))
+	for name, status := range statuses {
+		if status.Err == nil && status.State != destination.StateUnresolved {
+			continue
+		}
+		reason := status.Reason
+		if reason == "" && status.Err != nil {
+			reason = reasonForError(status.Err)
+		}
+		failures = append(failures, name+" ("+reason+")")
+	}
+	if len(failures) == 0 {
+		return "destination reconciliation (ReconcileError)"
+	}
+	sort.Strings(failures)
+	return strings.Join(failures, ", ")
+}
+
+func alertFailureSummary(statuses map[string]alertsruntime.Status) string {
+	failures := make([]string, 0, len(statuses))
+	for name, status := range statuses {
+		if name == "" || status.Err == nil {
+			continue
+		}
+		reason := status.Reason
+		if reason == "" {
+			reason = reasonForError(status.Err)
+		}
+		detail := reason
+		var apiErr *sentryapi.APIError
+		if sentryapi.AsAPIError(status.Err, &apiErr) {
+			detail += "; " + apiErr.Operation
+			if apiErr.StatusCode != 0 {
+				detail += fmt.Sprintf("; HTTP %d", apiErr.StatusCode)
+			}
+		}
+		failures = append(failures, name+" ("+detail+")")
+	}
+	if len(failures) == 0 {
+		return "alert reconciliation (ReconcileError)"
+	}
+	sort.Strings(failures)
+	if len(failures) > 8 {
+		remaining := len(failures) - 8
+		failures = append(failures[:8], fmt.Sprintf("and %d more", remaining))
+	}
+	return strings.Join(failures, ", ")
+}
+
+func clientKeyFailureSummary(statuses map[string]clientkeyruntime.Status, err error) string {
+	failures := make([]string, 0, len(statuses))
+	for name, status := range statuses {
+		if status.Err != nil {
+			failures = append(failures, namedComponentFailure(name, "spec.clientKeys", status.Reason, status.Err))
+		}
+	}
+	return joinedComponentFailures(failures, "spec.clientKeys", err)
+}
+
+func symbolSourceFailureSummary(statuses map[string]symbolsourceruntime.Status, err error) string {
+	failures := make([]string, 0, len(statuses))
+	for name, status := range statuses {
+		if status.Err != nil {
+			failure := namedComponentFailure(name, "spec.symbolSources", status.Reason, status.Err)
+			var inputErr *symbolSourceInputError
+			if errors.As(status.Err, &inputErr) {
+				failure += fmt.Sprintf(" input Secret %s/%s key %q", inputErr.Namespace, inputErr.Name, inputErr.Key)
+			}
+			failures = append(failures, failure)
+		}
+	}
+	return joinedComponentFailures(failures, "spec.symbolSources", err)
+}
+
+func codeMappingFailureSummary(statuses map[string]codemappingruntime.Status, err error) string {
+	failures := make([]string, 0, len(statuses))
+	for name, status := range statuses {
+		if status.Err != nil {
+			failure := namedComponentFailure(name, "spec.codeMappings", status.Reason, status.Err)
+			var catalogErr *codeMappingCatalogError
+			if errors.As(status.Err, &catalogErr) {
+				failure += fmt.Sprintf(" integration %q repository %q", catalogErr.Integration, catalogErr.Repository)
+			}
+			var apiErr *sentryapi.APIError
+			if errors.As(status.Err, &apiErr) {
+				failure += fmt.Sprintf("; Sentry API operation %q returned %s", apiErr.Operation, apiErr.Kind)
+				if apiErr.StatusCode != 0 {
+					failure += fmt.Sprintf(" (HTTP %d)", apiErr.StatusCode)
+				}
+				if apiErr.RequestID != "" {
+					failure += fmt.Sprintf(" request ID %q", apiErr.RequestID)
+				}
+			}
+			failures = append(failures, failure)
+		}
+	}
+	return joinedComponentFailures(failures, "spec.codeMappings", err)
+}
+
+func namedComponentFailure(name, root, reason string, err error) string {
+	if name == "" {
+		name = root
+	} else {
+		name = root + "[" + name + "]"
+	}
+	if reason == "" {
+		reason = reasonForError(err)
+	}
+	return name + " (" + reason + ")"
+}
+
+func joinedComponentFailures(failures []string, root string, err error) string {
+	if len(failures) == 0 {
+		return root + " (" + reasonForError(err) + ")"
+	}
+	sort.Strings(failures)
+	return strings.Join(failures, ", ")
 }
 
 type dsnReconcileResult struct {
@@ -357,6 +528,38 @@ func (r *SentryProjectReconciler) reconcileClientKeys(ctx context.Context, resou
 
 var errSymbolSourceSecret = errors.New("symbol-source Secret input is unavailable")
 
+type symbolSourceInputError struct {
+	Source    string
+	Namespace string
+	Name      string
+	Key       string
+	Err       error
+}
+
+func (e *symbolSourceInputError) Error() string {
+	return fmt.Sprintf("symbol source %s input %s/%s key %q is unavailable", e.Source, e.Namespace, e.Name, e.Key)
+}
+
+func (e *symbolSourceInputError) Unwrap() error { return e.Err }
+
+type symbolSourceSpecError struct {
+	Source string
+}
+
+func (e *symbolSourceSpecError) Error() string {
+	return fmt.Sprintf("symbol source %s must configure exactly one of http, s3, or gcs", e.Source)
+}
+
+func (e *symbolSourceSpecError) Unwrap() error { return symbolsourceruntime.ErrInvalidInput }
+
+type projectSecretInputError struct {
+	Namespace string
+	Name      string
+	Key       string
+}
+
+func (*projectSecretInputError) Error() string { return "project Secret input is unavailable" }
+
 func (r *SentryProjectReconciler) reconcileSymbolSources(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, connection *sentryconfigurationv1alpha1.SentryConnection, apiClient *sentryapi.Client, projectResult projectruntime.Result) symbolsourceruntime.Result {
 	record, err := r.Bindings.GetBinding(ctx, string(resource.UID))
 	if err != nil {
@@ -370,7 +573,18 @@ func (r *SentryProjectReconciler) reconcileSymbolSources(ctx context.Context, re
 	}
 	desired, err := r.loadSymbolSourceDesired(ctx, resource)
 	if err != nil {
-		return symbolsourceruntime.Result{Bindings: record.Binding.SymbolSources, Statuses: map[string]symbolsourceruntime.Status{"": {State: symbolsourceruntime.StateError, Reason: "SymbolSourceSecretUnavailable", Err: err}}}
+		name := ""
+		reason := "SymbolSourceInvalid"
+		var inputErr *symbolSourceInputError
+		if errors.As(err, &inputErr) {
+			name = inputErr.Source
+			reason = "SymbolSourceSecretUnavailable"
+		}
+		var specErr *symbolSourceSpecError
+		if errors.As(err, &specErr) {
+			name = specErr.Source
+		}
+		return symbolsourceruntime.Result{Bindings: record.Binding.SymbolSources, Statuses: map[string]symbolsourceruntime.Status{name: {State: symbolsourceruntime.StateError, Reason: reason, Err: err}}}
 	}
 	adapter := symbolsourceruntime.Adapter(&symbolsourceruntime.HTTPAdapter{Client: apiClient})
 	if r.NewSymbolSourceAdapter != nil {
@@ -405,7 +619,12 @@ func (r *SentryProjectReconciler) reconcileCodeMappings(ctx context.Context, res
 	}
 	desired, err := codeMappingDesired(*resource.Spec.CodeMappings, connection.Spec.Integrations)
 	if err != nil {
-		return codemappingruntime.Result{Bindings: record.Binding.CodeMappings, Statuses: map[string]codemappingruntime.Status{"": {State: codemappingruntime.StateError, Reason: "SourceCodeAliasUnresolved", Err: err}}}
+		name := ""
+		var catalogErr *codeMappingCatalogError
+		if errors.As(err, &catalogErr) {
+			name = catalogErr.Mapping
+		}
+		return codemappingruntime.Result{Bindings: record.Binding.CodeMappings, Statuses: map[string]codemappingruntime.Status{name: {State: codemappingruntime.StateError, Reason: "CodeMappingCatalogMissing", Err: err}}}
 	}
 	adapter := codemappingruntime.Adapter(&codemappingruntime.HTTPAdapter{Client: apiClient})
 	if r.NewCodeMappingAdapter != nil {
@@ -426,9 +645,23 @@ func (r *SentryProjectReconciler) reconcileCodeMappings(ctx context.Context, res
 	return result
 }
 
+type codeMappingCatalogError struct {
+	Mapping     string
+	Integration string
+	Repository  string
+}
+
+func (e *codeMappingCatalogError) Error() string {
+	return fmt.Sprintf("code mapping %s catalog aliases %s/%s did not resolve exactly once", e.Mapping, e.Integration, e.Repository)
+}
+
+func (e *codeMappingCatalogError) Unwrap() error { return codemappingruntime.ErrCatalogMissing }
+
 func codeMappingDesired(specs map[string]sentryconfigurationv1alpha1.CodeMappingSpec, integrations *sentryconfigurationv1alpha1.ConnectionIntegrations) (map[string]codemappingruntime.Desired, error) {
 	if len(specs) > 0 && (integrations == nil || integrations.SourceCode == nil) {
-		return nil, codemappingruntime.ErrCatalogMissing
+		for name, spec := range specs {
+			return nil, &codeMappingCatalogError{Mapping: name, Integration: spec.Integration, Repository: spec.Repository}
+		}
 	}
 	result := make(map[string]codemappingruntime.Desired, len(specs))
 	for name, spec := range specs {
@@ -437,25 +670,25 @@ func codeMappingDesired(specs map[string]sentryconfigurationv1alpha1.CodeMapping
 			candidate := &integrations.SourceCode.Installations[index]
 			if candidate.Name == spec.Integration {
 				if installation != nil {
-					return nil, codemappingruntime.ErrCatalogMissing
+					return nil, &codeMappingCatalogError{Mapping: name, Integration: spec.Integration, Repository: spec.Repository}
 				}
 				installation = candidate
 			}
 		}
 		if installation == nil {
-			return nil, codemappingruntime.ErrCatalogMissing
+			return nil, &codeMappingCatalogError{Mapping: name, Integration: spec.Integration, Repository: spec.Repository}
 		}
 		repositoryName := ""
 		for _, repository := range installation.Repositories {
 			if repository.Name == spec.Repository {
 				if repositoryName != "" {
-					return nil, codemappingruntime.ErrCatalogMissing
+					return nil, &codeMappingCatalogError{Mapping: name, Integration: spec.Integration, Repository: spec.Repository}
 				}
 				repositoryName = repository.SentryName
 			}
 		}
 		if repositoryName == "" {
-			return nil, codemappingruntime.ErrCatalogMissing
+			return nil, &codeMappingCatalogError{Mapping: name, Integration: spec.Integration, Repository: spec.Repository}
 		}
 		result[name] = codemappingruntime.Desired{IntegrationAlias: spec.Integration, Provider: string(installation.Provider), IntegrationName: installation.SentryName, RepositoryAlias: spec.Repository, RepositoryName: repositoryName, StackRoot: spec.StackRoot, SourceRoot: spec.SourceRoot, DefaultBranch: spec.DefaultBranch, ImportCodeowners: spec.ImportCodeowners}
 	}
@@ -475,7 +708,7 @@ func (r *SentryProjectReconciler) loadSymbolSourceDesired(ctx context.Context, r
 			if spec.HTTP.PasswordSecretRef != nil {
 				value, err := r.loadProjectSecretKey(ctx, resource.Namespace, *spec.HTTP.PasswordSecretRef)
 				if err != nil {
-					return nil, err
+					return nil, newSymbolSourceInputError(name, resource.Namespace, *spec.HTTP.PasswordSecretRef, err)
 				}
 				desired.Password = value
 			}
@@ -488,11 +721,11 @@ func (r *SentryProjectReconciler) loadSymbolSourceDesired(ctx context.Context, r
 			desired.Prefix = spec.S3.Prefix
 			accessKey, err := r.loadProjectSecretKey(ctx, resource.Namespace, spec.S3.AccessKeySecretRef)
 			if err != nil {
-				return nil, err
+				return nil, newSymbolSourceInputError(name, resource.Namespace, spec.S3.AccessKeySecretRef, err)
 			}
 			secretKey, err := r.loadProjectSecretKey(ctx, resource.Namespace, spec.S3.SecretKeySecretRef)
 			if err != nil {
-				return nil, err
+				return nil, newSymbolSourceInputError(name, resource.Namespace, spec.S3.SecretKeySecretRef, err)
 			}
 			desired.AccessKey = accessKey
 			desired.SecretKey = secretKey
@@ -505,16 +738,20 @@ func (r *SentryProjectReconciler) loadSymbolSourceDesired(ctx context.Context, r
 			desired.Prefix = spec.GCS.Prefix
 			privateKey, err := r.loadProjectSecretKey(ctx, resource.Namespace, spec.GCS.PrivateKeySecretRef)
 			if err != nil {
-				return nil, err
+				return nil, newSymbolSourceInputError(name, resource.Namespace, spec.GCS.PrivateKeySecretRef, err)
 			}
 			desired.PrivateKey = privateKey
 		}
 		if types != 1 {
-			return nil, symbolsourceruntime.ErrInvalidInput
+			return nil, &symbolSourceSpecError{Source: name}
 		}
 		result[name] = desired
 	}
 	return result, nil
+}
+
+func newSymbolSourceInputError(source, namespace string, ref sentryconfigurationv1alpha1.SecretKeyReference, err error) error {
+	return &symbolSourceInputError{Source: source, Namespace: namespace, Name: ref.Name, Key: ref.Key, Err: err}
 }
 
 func (r *SentryProjectReconciler) loadProjectSecretKey(ctx context.Context, namespace string, ref sentryconfigurationv1alpha1.SecretKeyReference) (string, error) {
@@ -679,6 +916,17 @@ func (r *SentryProjectReconciler) reconcileSettings(ctx context.Context, resourc
 	if projectResult.AccessMode != binding.AccessManage {
 		return failedSettingsResult(resource.Spec.Settings, settingsruntime.ErrInvalidDesiredState)
 	}
+	var securityToken *string
+	var securityErr error
+	if resource.Spec.Settings.Security != nil && resource.Spec.Settings.Security.TokenSecretRef != nil {
+		ref := *resource.Spec.Settings.Security.TokenSecretRef
+		value, err := r.loadSecurityToken(ctx, resource.Namespace, ref)
+		if err != nil {
+			securityErr = err
+		} else {
+			securityToken = &value
+		}
+	}
 	record, err := r.Bindings.GetBinding(ctx, string(resource.UID))
 	if err != nil {
 		return failedSettingsResult(resource.Spec.Settings, err)
@@ -690,11 +938,13 @@ func (r *SentryProjectReconciler) reconcileSettings(ctx context.Context, resourc
 		}
 	}
 	return (&settingsruntime.Engine{Adapter: factory(apiClient)}).Reconcile(ctx, settingsruntime.Input{
-		Organization: connection.Spec.Organization,
-		ProjectSlug:  record.Binding.Slug,
-		Desired:      resource.Spec.Settings,
-		Modern:       connection.Spec.Compatibility.Alerts == sentryconfigurationv1alpha1.AlertCompatibilityModern26,
-		Authorize:    settingsruntime.Authorization(r.dsnAuthorizer(resource, connection, record.Binding)),
+		Organization:  connection.Spec.Organization,
+		ProjectSlug:   record.Binding.Slug,
+		Desired:       resource.Spec.Settings,
+		Modern:        connection.Spec.Compatibility.Alerts == sentryconfigurationv1alpha1.AlertCompatibilitySentry26,
+		SecurityToken: securityToken,
+		SecurityErr:   securityErr,
+		Authorize:     settingsruntime.Authorization(r.dsnAuthorizer(resource, connection, record.Binding)),
 	})
 }
 
@@ -712,18 +962,32 @@ func failedSettingsResult(desired *sentryconfigurationv1alpha1.ProjectSettings, 
 		Grouping:      failed(desired.Grouping != nil),
 		Symbolication: failed(desired.Symbolication != nil),
 		Notifications: failed(desired.Notifications != nil),
+		Security:      failed(desired.Security != nil),
 	}
 }
 
-func (r *SentryProjectReconciler) reconcileIssueOwnership(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, connection *sentryconfigurationv1alpha1.SentryConnection, apiClient *sentryapi.Client, projectResult projectruntime.Result, projectAccessErr error) issueownershipruntime.Result {
+func (r *SentryProjectReconciler) loadSecurityToken(ctx context.Context, namespace string, ref sentryconfigurationv1alpha1.SecretKeyReference) (string, error) {
+	inputErr := &projectSecretInputError{Namespace: namespace, Name: ref.Name, Key: ref.Key}
+	if namespace == "" || ref.Name != sentryconfigurationv1alpha1.ProjectInputSecretName || ref.Key == "" || strings.ContainsAny(ref.Key, "\r\n\x00") {
+		return "", inputErr
+	}
+	secret := &corev1.Secret{}
+	if err := r.outputSecrets().Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, secret); err != nil {
+		return "", inputErr
+	}
+	value, found := secret.Data[ref.Key]
+	if !found || len(value) == 0 {
+		return "", inputErr
+	}
+	return string(value), nil
+}
+
+func (r *SentryProjectReconciler) reconcileIssueOwnership(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, connection *sentryconfigurationv1alpha1.SentryConnection, apiClient *sentryapi.Client, projectResult projectruntime.Result, projectAccess projectaccessruntime.Result) issueownershipruntime.Result {
 	if resource.Spec.IssueOwnership == nil {
 		return issueownershipruntime.Result{}
 	}
 	if projectResult.AccessMode != binding.AccessManage {
 		return issueownershipruntime.Result{Managed: true, Err: issueownershipruntime.ErrInvalidDesiredState}
-	}
-	if projectAccessErr != nil {
-		return issueownershipruntime.Result{Managed: true, Err: errors.Join(issueownershipruntime.ErrAuthorization, projectAccessErr)}
 	}
 	record, err := r.Bindings.GetBinding(ctx, string(resource.UID))
 	if err != nil {
@@ -732,6 +996,16 @@ func (r *SentryProjectReconciler) reconcileIssueOwnership(ctx context.Context, r
 	allowedTeams, policyErr := policy.IssueOwnershipTeams(resource.Spec)
 	if policyErr != nil {
 		return issueownershipruntime.Result{Managed: true, Err: errors.Join(issueownershipruntime.ErrAuthorization, policyErr)}
+	}
+	if projectAccess.Err != nil {
+		for _, team := range allowedTeams {
+			if team == resource.Spec.Team {
+				continue
+			}
+			if _, found := projectAccess.Bindings[team]; !found {
+				return issueownershipruntime.Result{Managed: true, Err: &issueOwnershipTeamUnavailableError{Team: team, Err: projectAccess.Err}}
+			}
+		}
 	}
 	adapter := issueownershipruntime.Adapter(&issueownershipruntime.HTTPAdapter{Client: apiClient})
 	if r.NewIssueOwnershipAdapter != nil {
@@ -864,10 +1138,73 @@ func (r *SentryProjectReconciler) reconcileAlerts(ctx context.Context, resource 
 	if reflect.DeepEqual(record.Binding.Alerts, next.Alerts) && reflect.DeepEqual(record.Binding.Tombstones, next.Tombstones) && reflect.DeepEqual(record.Binding.PinnedAdapters, next.PinnedAdapters) && reflect.DeepEqual(record.Binding.AlertPolicy, next.AlertPolicy) && reflect.DeepEqual(record.Binding.AlertPolicies, next.AlertPolicies) {
 		return result
 	}
-	if _, err := r.Bindings.UpdateBinding(ctx, record, next); err != nil {
+	if err := r.persistAlertBinding(ctx, resource, connection, record, next); err != nil {
+		if result.Statuses == nil {
+			result.Statuses = make(map[string]alertsruntime.Status)
+		}
 		result.Statuses[""] = alertsruntime.Status{State: alertsruntime.StateError, Reason: "AlertStatePersistFailed", Err: err}
 	}
 	return result
+}
+
+// persistAlertBinding retries one resource-version conflict when only unrelated
+// project components changed while Sentry processed the alert mutation. The alert
+// fields remain compare-and-swap protected: a concurrent alert writer is never
+// overwritten and every retry revalidates the current Kubernetes intent and owner.
+func (r *SentryProjectReconciler) persistAlertBinding(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, connection *sentryconfigurationv1alpha1.SentryConnection, previous binding.BindingRecord, next binding.ProjectBinding) error {
+	if _, err := r.Bindings.UpdateBinding(ctx, previous, next); err == nil {
+		return nil
+	} else if !apierrors.IsConflict(err) {
+		return err
+	}
+
+	latest, err := r.Bindings.GetBinding(ctx, string(resource.UID))
+	if err != nil {
+		return err
+	}
+	merged, ok := mergeAlertBindingAfterConflict(previous.Binding, latest.Binding, next)
+	if !ok {
+		return apierrors.NewConflict(corev1.Resource("secrets"), latest.Name, fmt.Errorf("protected alert state changed concurrently"))
+	}
+	if err := r.alertAuthorizer(resource, connection, latest.Binding)(ctx); err != nil {
+		return err
+	}
+	_, err = r.Bindings.UpdateBinding(ctx, latest, merged)
+	return err
+}
+
+func mergeAlertBindingAfterConflict(previous, latest, next binding.ProjectBinding) (binding.ProjectBinding, bool) {
+	identityMatches := previous.Project.UID == latest.Project.UID &&
+		previous.Connection == latest.Connection &&
+		previous.Installation == latest.Installation &&
+		previous.Organization == latest.Organization &&
+		previous.Slug == latest.Slug &&
+		previous.ExternalIdentity == latest.ExternalIdentity &&
+		reflect.DeepEqual(previous.Marker, latest.Marker)
+	if !identityMatches || !unchangedOrAlreadyApplied(previous.Alerts, latest.Alerts, next.Alerts) ||
+		!unchangedOrAlreadyApplied(previous.Tombstones, latest.Tombstones, next.Tombstones) ||
+		!unchangedOrAlreadyApplied(previous.AlertPolicy, latest.AlertPolicy, next.AlertPolicy) ||
+		!unchangedOrAlreadyApplied(previous.AlertPolicies, latest.AlertPolicies, next.AlertPolicies) ||
+		!unchangedOrAlreadyApplied(previous.PinnedAdapters["alerts"], latest.PinnedAdapters["alerts"], next.PinnedAdapters["alerts"]) {
+		return binding.ProjectBinding{}, false
+	}
+
+	merged := latest
+	merged.Alerts = next.Alerts
+	merged.Tombstones = next.Tombstones
+	merged.AlertPolicy = next.AlertPolicy
+	merged.AlertPolicies = next.AlertPolicies
+	merged.PinnedAdapters = cloneStringMap(latest.PinnedAdapters)
+	if adapter, found := next.PinnedAdapters["alerts"]; found {
+		merged.PinnedAdapters["alerts"] = adapter
+	} else {
+		delete(merged.PinnedAdapters, "alerts")
+	}
+	return merged, true
+}
+
+func unchangedOrAlreadyApplied(previous, latest, next any) bool {
+	return reflect.DeepEqual(previous, latest) || reflect.DeepEqual(latest, next)
 }
 
 func alertDesiredFromSpec(alert sentryconfigurationv1alpha1.AlertSpec, owner binding.ChildOwner, integrations *sentryconfigurationv1alpha1.ConnectionIntegrations) (alertsruntime.Desired, error) {
@@ -1086,7 +1423,7 @@ func alertCapabilities(spec sentryconfigurationv1alpha1.SentryConnectionSpec) []
 		return nil
 	}
 	switch spec.Compatibility.Alerts {
-	case sentryconfigurationv1alpha1.AlertCompatibilityLegacy24:
+	case sentryconfigurationv1alpha1.AlertCompatibilitySentry24:
 		return []alertsruntime.Capability{{
 			Name: alertsruntime.LegacyCombinedAdapter,
 			Triggers: map[alertsruntime.Trigger]bool{
@@ -1096,12 +1433,12 @@ func alertCapabilities(spec sentryconfigurationv1alpha1.SentryConnectionSpec) []
 			},
 			SupportsUpdate: true, SupportsToggle: false,
 		}}
-	case sentryconfigurationv1alpha1.AlertCompatibilityModern26:
+	case sentryconfigurationv1alpha1.AlertCompatibilitySentry26:
 		return []alertsruntime.Capability{{
 			Name: alertsruntime.ModernMetricIssueAdapter,
 			Triggers: map[alertsruntime.Trigger]bool{
 				alertsruntime.TriggerFirstSeen: true, alertsruntime.TriggerRegression: true, alertsruntime.TriggerResolved: true, alertsruntime.TriggerEscalation: true,
-				alertsruntime.TriggerEventCount: true, alertsruntime.TriggerUserCount: true, alertsruntime.TriggerCrashFreeSessions: true,
+				alertsruntime.TriggerEventCount: true, alertsruntime.TriggerUserCount: true, alertsruntime.TriggerSessions: true, alertsruntime.TriggerCrashFreeSessions: true,
 				alertsruntime.TriggerCrashFreeUsers: true, alertsruntime.TriggerThroughput: true, alertsruntime.TriggerDuration: true,
 				alertsruntime.TriggerFailureRate: true, alertsruntime.TriggerLCP: true, alertsruntime.TriggerLogs: true,
 				alertsruntime.TriggerApplicationMetric: true,
@@ -1325,12 +1662,36 @@ func reasonForAlertPolicyError(err error) string {
 func (r *SentryProjectReconciler) reportAlertPolicyFailure(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, reason string) (ctrl.Result, error) {
 	base := resource.DeepCopy()
 	resource.Status.ObservedGeneration = resource.Generation
-	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{Type: "AlertPolicyReady", Status: metav1.ConditionFalse, ObservedGeneration: resource.Generation, Reason: reason, Message: "The referenced alert policy could not be merged safely; no alert or notification target mutation was attempted."})
-	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: resource.Generation, Reason: reason, Message: "The referenced alert policy is not ready."})
+	message := alertPolicyFailureMessage(resource, reason)
+	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{Type: "AlertPolicyReady", Status: metav1.ConditionFalse, ObservedGeneration: resource.Generation, Reason: reason, Message: message})
+	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: resource.Generation, Reason: reason, Message: message})
 	if err := r.Status().Patch(ctx, resource, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+func alertPolicyFailureMessage(resource *sentryconfigurationv1alpha1.SentryProject, reason string) string {
+	names := slices.Clone(resource.Spec.AlertPolicies)
+	field := "spec.alertPolicies"
+	if len(names) == 0 && resource.Spec.AlertPolicy != "" {
+		names = []string{resource.Spec.AlertPolicy}
+		field = "spec.alertPolicy"
+	}
+	slices.Sort(names)
+	selection := strings.Join(names, ", ")
+	switch reason {
+	case "AlertPolicyNotFound":
+		return fmt.Sprintf("Referenced SentryAlertPolicy %q does not exist. Create it or remove it from %s. Policy deletion cleans up its protected alerts and notification targets before releasing the policy finalizer.", selection, field)
+	case "AlertPolicySentryMismatch":
+		return fmt.Sprintf("Referenced SentryAlertPolicy %q selects a different SentryConnection. Set its spec.sentry to %q or remove it from %s.", selection, resource.Spec.Sentry, field)
+	case "PolicyLocalConflict":
+		return fmt.Sprintf("Referenced SentryAlertPolicy %q declares an alert or notification-target key also declared by this project or another selected policy. Rename the duplicate key in %s or in the policy.", selection, field)
+	case "AlertPolicyTargetNotFound":
+		return fmt.Sprintf("Referenced SentryAlertPolicy %q contains an alert action whose destination is not declared by the same policy. Correct the action destination or the policy notificationTargets entry.", selection)
+	default:
+		return fmt.Sprintf("Referenced SentryAlertPolicy %q is invalid and cannot be merged. Inspect its Ready condition and correct the policy before retrying this project.", selection)
+	}
 }
 
 func safeDestinationStatuses(statuses map[string]destination.Status, existing map[string]sentryconfigurationv1alpha1.DestinationStatus) map[string]sentryconfigurationv1alpha1.DestinationStatus {
@@ -1357,12 +1718,47 @@ func safeAlertStatuses(statuses map[string]alertsruntime.Status) map[string]sent
 		if name == "" {
 			continue
 		}
-		result[name] = sentryconfigurationv1alpha1.AlertStatus{State: status.State, Reason: status.Reason}
+		result[name] = sentryconfigurationv1alpha1.AlertStatus{State: status.State, Reason: status.Reason, Message: safeAlertStatusMessage(status)}
 	}
 	if len(result) == 0 {
 		return nil
 	}
 	return result
+}
+
+func safeAlertStatusMessage(status alertsruntime.Status) string {
+	if status.Err == nil {
+		return ""
+	}
+	var apiErr *sentryapi.APIError
+	if sentryapi.AsAPIError(status.Err, &apiErr) {
+		return apiErr.Error() + ". Verify the alert fields and every referenced team, environment, and notification target."
+	}
+	var destinationErr *alertsruntime.DestinationUnavailableError
+	if errors.As(status.Err, &destinationErr) {
+		return fmt.Sprintf("The alert references notification target %q, but that target is not Active. Correct spec.notificationTargets or the alert action destination.", destinationErr.Name)
+	}
+	if errors.Is(status.Err, alertsruntime.ErrModernInvalidState) {
+		return "Modern alert remote-state validation failed during: " + status.Err.Error() + ". The message contains only the local alert key and safe adapter stage; no credentials or protected payload are exposed."
+	}
+	messages := map[string]string{
+		"InvalidAlert":                "The alert specification is invalid for the selected compatibility profile. Correct the named alert fields.",
+		"AlertAdapterUnavailable":     "No compatible alert adapter can safely reconcile this alert. Check the connection compatibility profile and alert kind.",
+		"AlertUpdateUnsupported":      "This Sentry compatibility profile cannot safely update the existing rule in place. Remove the alert key, wait for guarded deletion, then add the corrected rule.",
+		"AlertMissing":                "The protected Sentry alert no longer exists. Remove the alert key, wait for cleanup, then add it again.",
+		"AlertOwnershipLost":          "The protected alert identity no longer has the expected ownership evidence. Restore the owned object or remove the conflicting object before retrying.",
+		"DynamicDetectionUnavailable": "Dynamic detection is unavailable because this Sentry deployment does not expose the required backend capability.",
+		"AlertIntentConflict":         "A previous alert mutation is still Submitted with a different desired hash. The operator will supersede it only after exact ownership and remote-state verification.",
+		"AlertVerificationFailed":     "Sentry accepted the alert mutation, but read-after-write verification did not confirm the requested state. The operator will retry the same idempotent intent.",
+		"AlertAuditUnavailable":       "The alert mutation was blocked because the operator could not record its audit event. Restore the configured audit sink before retrying.",
+		"AlertRemoteStateInvalid":     "The protected modern alert binding does not resolve to one consistent detector/workflow pair. The operator will attempt ownership-checked recovery; inspect the same alert key if this persists.",
+		"AlertProtectedStateInvalid":  "The protected alert journal or binding failed structural or revision validation. The operator will not mutate Sentry until that protected state can be recovered safely.",
+		"AlertOperationFailed":        "Alert reconciliation failed without exposing unsafe remote response data. Inspect the operator log entry for the same project and alert key.",
+	}
+	if message := messages[status.Reason]; message != "" {
+		return message
+	}
+	return "Alert reconciliation failed with reason " + status.Reason + "."
 }
 
 func safeClientKeyStatuses(statuses map[string]clientkeyruntime.Status) map[string]sentryconfigurationv1alpha1.ClientKeyStatus {

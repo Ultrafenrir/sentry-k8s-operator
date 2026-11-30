@@ -143,22 +143,64 @@ func legacyIssueFilters(issue *IssueDesired) ([]map[string]any, error) {
 		}
 		payload := map[string]any{"id": id}
 		switch filter.Type {
+		case "age":
+			value, err := strconv.Atoi(filter.Value)
+			if err != nil || value < 1 || filter.Operator != "gt" && filter.Operator != "gte" && filter.Operator != "lt" && filter.Operator != "lte" {
+				return nil, ErrLegacyInvalidState
+			}
+			comparisonType := "older"
+			if filter.Operator == "lt" || filter.Operator == "lte" {
+				comparisonType = "newer"
+			}
+			payload["comparison_type"], payload["value"], payload["time"] = comparisonType, value, "minute"
+		case "assignment":
+			if filter.Operator != "eq" || filter.Value != "unassigned" {
+				return nil, ErrLegacyInvalidState
+			}
+			payload["targetType"] = "Unassigned"
+		case "category":
+			category, ok := map[string]string{"error": "1", "performance": "2", "profile": "3", "cron": "4", "replay": "5", "feedback": "6", "uptime": "7"}[filter.Value]
+			if !ok || filter.Operator != "eq" {
+				return nil, ErrLegacyInvalidState
+			}
+			payload["value"] = category
+		case "frequency":
+			value, err := strconv.Atoi(filter.Value)
+			if err != nil || value < 1 || filter.Operator != "gte" {
+				return nil, ErrLegacyInvalidState
+			}
+			payload["value"] = value
 		case "tag":
-			payload["match"], payload["key"], payload["value"] = filter.Operator, filter.Key, filter.Value
-		case "event-attribute":
-			payload["match"], payload["attribute"], payload["value"] = filter.Operator, filter.Key, filter.Value
-		case "level":
-			level, ok := legacyLevel(filter.Value)
+			match, ok := legacyTextMatch(filter.Operator)
 			if !ok {
 				return nil, ErrLegacyInvalidState
 			}
+			payload["match"], payload["key"], payload["value"] = match, filter.Key, filter.Value
+		case "event-attribute":
+			match, ok := legacyTextMatch(filter.Operator)
+			if !ok {
+				return nil, ErrLegacyInvalidState
+			}
+			payload["match"], payload["attribute"], payload["value"] = match, filter.Key, filter.Value
+		case "latest-release":
+			if filter.Operator != "eq" || filter.Value != "true" {
+				return nil, ErrLegacyInvalidState
+			}
+		case "level":
+			level, ok := legacyLevel(filter.Value)
+			if !ok || filter.Operator != "eq" && filter.Operator != "gte" && filter.Operator != "lte" {
+				return nil, ErrLegacyInvalidState
+			}
 			payload["match"], payload["level"] = filter.Operator, level
-		default:
-			payload["comparison_type"], payload["key"], payload["value"] = filter.Operator, filter.Key, filter.Value
 		}
 		result = append(result, payload)
 	}
 	return result, nil
+}
+
+func legacyTextMatch(operator string) (string, bool) {
+	match, ok := map[string]string{"eq": "eq", "neq": "ne", "contains": "co"}[operator]
+	return match, ok
 }
 
 func legacyLevel(value string) (string, bool) {
@@ -227,7 +269,7 @@ func (a *LegacyHTTPAdapter) legacyMetricActions(ctx context.Context, organizatio
 		}
 		items := converted.([]legacyMetricAction)
 		if len(items) == 1 && items[0].Type == "pagerduty" {
-			items[0].Severity = action.PagerDutySeverity
+			items[0].Priority = action.PagerDutySeverity
 		}
 		result[status] = append(result[status], items...)
 	}
@@ -300,6 +342,18 @@ func legacyMetricSource(preset string) (string, string, string, []string) {
 }
 
 func legacyInterval(minutes int32) string {
+	if interval, ok := map[int32]string{
+		1:     "1m",
+		5:     "5m",
+		10:    "10m",
+		15:    "15m",
+		30:    "30m",
+		60:    "1h",
+		1440:  "1d",
+		10080: "1w",
+	}[minutes]; ok {
+		return interval
+	}
 	return strconv.FormatInt(int64(minutes), 10) + "m"
 }
 

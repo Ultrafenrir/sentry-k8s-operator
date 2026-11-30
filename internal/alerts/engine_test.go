@@ -39,6 +39,26 @@ func TestDynamicBackendFailureHasStableReason(t *testing.T) {
 	}
 }
 
+func TestInternalAlertFailuresHaveActionableStableReasons(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{ErrJournalConflict, "AlertIntentConflict"},
+		{ErrMutationUnverified, "AlertVerificationFailed"},
+		{ErrAuditUnavailable, "AlertAuditUnavailable"},
+		{ErrModernInvalidState, "AlertRemoteStateInvalid"},
+		{binding.ErrInvalidRecord, "AlertProtectedStateInvalid"},
+	}
+	for _, test := range tests {
+		if got := reasonFor(test.err); got != test.want {
+			t.Fatalf("reasonFor(%v)=%q want %q", test.err, got, test.want)
+		}
+	}
+}
+
 func TestAbsentAlertsDoesNotManageExistingChildren(t *testing.T) {
 	current := map[string]binding.AlertBinding{"existing": {ExternalIdentity: "alert-1"}}
 	result := (&Engine{}).Reconcile(context.Background(), Input{Manage: false, Current: current, DestinationCleanup: []string{"chat"}})
@@ -270,6 +290,51 @@ func TestModernReenableCanonicalizesWorkflowAfterToggle(t *testing.T) {
 	}
 }
 
+func TestModernMissingBoundPairIsRecreatedWithProtectedOwnership(t *testing.T) {
+	t.Parallel()
+
+	adapter := newFakeAdapter()
+	input := baseInput(adapter, func(context.Context) error { return nil })
+	input.Capabilities = []Capability{{Name: ModernMetricIssueAdapter, Triggers: allTriggers(), SupportsUpdate: true, SupportsToggle: true}}
+	desired := Desired{Trigger: TriggerEventCount, WindowMinutes: 5, Threshold: 20, Enabled: true, Notify: []string{"chat"}}
+	current := boundAlert("rule", ModernMetricIssueAdapter, desired, testMarker)
+	input.Current = map[string]binding.AlertBinding{"rule": current}
+	input.PinnedAdapter = ModernMetricIssueAdapter
+	input.Desired = map[string]Desired{"rule": desired}
+
+	result := newTestEngine(adapter).Reconcile(context.Background(), input)
+	if err := result.Err(); err != nil {
+		t.Fatalf("missing modern pair was not recreated: %v", err)
+	}
+	if !reflect.DeepEqual(adapter.operations, []string{"ensure:rule"}) || result.Bindings["rule"].ExternalIdentity == "" {
+		t.Fatalf("recovery operations=%v binding=%#v", adapter.operations, result.Bindings["rule"])
+	}
+}
+
+func TestModernInconsistentBoundIdentityIsRecreatedWithProtectedOwnership(t *testing.T) {
+	t.Parallel()
+
+	adapter := newFakeAdapter()
+	input := baseInput(adapter, func(context.Context) error { return nil })
+	input.Capabilities = []Capability{{Name: ModernMetricIssueAdapter, Triggers: allTriggers(), SupportsUpdate: true, SupportsToggle: true}}
+	desired := Desired{Trigger: TriggerUserCount, WindowMinutes: 15, Threshold: 4, Enabled: true, Notify: []string{"chat"}}
+	current := boundAlert("rule", ModernMetricIssueAdapter, desired, testMarker)
+	observed := observedFromBinding(current)
+	observed.Identity = "inconsistent-modern-pair"
+	adapter.objects[current.ExternalIdentity] = observed
+	input.Current = map[string]binding.AlertBinding{"rule": current}
+	input.PinnedAdapter = ModernMetricIssueAdapter
+	input.Desired = map[string]Desired{"rule": desired}
+
+	result := newTestEngine(adapter).Reconcile(context.Background(), input)
+	if err := result.Err(); err != nil {
+		t.Fatalf("inconsistent modern identity was not recreated: %v", err)
+	}
+	if !reflect.DeepEqual(adapter.operations, []string{"ensure:rule"}) {
+		t.Fatalf("recovery operations=%v", adapter.operations)
+	}
+}
+
 func TestCanonicalHashIgnoresNotifyOrderAndRejectsDuplicates(t *testing.T) {
 	left := normalize(Desired{Trigger: TriggerFirstSeen, Enabled: true, Notify: []string{"pager", "chat"}})
 	right := normalize(Desired{Trigger: TriggerFirstSeen, Enabled: true, Notify: []string{"chat", "pager"}})
@@ -285,6 +350,40 @@ func TestCanonicalHashIgnoresNotifyOrderAndRejectsDuplicates(t *testing.T) {
 	}
 	if !errors.Is(validateDesired("affected-users", Desired{Trigger: TriggerUserCount, Enabled: true, Notify: []string{"chat"}}, destinations, false), ErrInvalidInput) {
 		t.Fatal("user-count without metric bounds was accepted")
+	}
+}
+
+func TestCrashFreeIntervalsAreValidatedBeforeSentryIO(t *testing.T) {
+	t.Parallel()
+
+	destinations := map[string]binding.DestinationBinding{"chat": {State: "Active"}}
+	for _, minutes := range []int32{30, 60, 120, 240, 720, 1440} {
+		desired := Desired{Metric: &MetricDesired{Preset: "crash-free-sessions", IntervalMinutes: minutes, Detection: DetectionDesired{Kind: "static"}}, Enabled: true, Notify: []string{"chat"}}
+		if err := validateDesired("crash-free", desired, destinations, false); err != nil {
+			t.Fatalf("supported interval %d rejected: %v", minutes, err)
+		}
+	}
+	for _, minutes := range []int32{1, 5, 10, 15, 1441} {
+		desired := Desired{Metric: &MetricDesired{Preset: "crash-free-users", IntervalMinutes: minutes, Detection: DetectionDesired{Kind: "static"}}, Enabled: true, Notify: []string{"chat"}}
+		if !errors.Is(validateDesired("crash-free", desired, destinations, false), ErrInvalidInput) {
+			t.Fatalf("unsupported interval %d was accepted", minutes)
+		}
+	}
+}
+
+func TestValidateDesiredNamesUnavailableDestination(t *testing.T) {
+	desired := Desired{Trigger: TriggerFirstSeen, Enabled: true, Notify: []string{"pagerDuty/Missing Service"}}
+	err := validateDesired("rule", desired, map[string]binding.DestinationBinding{}, false)
+	var destinationErr *DestinationUnavailableError
+	if !errors.As(err, &destinationErr) || destinationErr.Name != "pagerDuty/Missing Service" || reasonFor(err) != "AlertDestinationUnavailable" {
+		t.Fatalf("error=%v destination=%#v reason=%q", err, destinationErr, reasonFor(err))
+	}
+	adapter := newFakeAdapter()
+	input := baseInput(adapter, func(context.Context) error { return nil })
+	input.Desired = map[string]Desired{"rule": desired}
+	result := newTestEngine(adapter).Reconcile(context.Background(), input)
+	if result.Statuses["rule"].Reason != "AlertDestinationUnavailable" {
+		t.Fatalf("reconcile status=%#v", result.Statuses["rule"])
 	}
 }
 
@@ -397,6 +496,91 @@ func TestSubmittedDifferentIntentFailsClosed(t *testing.T) {
 	})
 	if !errors.Is(err, ErrJournalConflict) || applied {
 		t.Fatalf("different intent did not fail closed: err=%v applied=%v", err, applied)
+	}
+}
+
+func TestSubmittedDifferentModernEnsureCanSupersedeAfterOwnedCleanup(t *testing.T) {
+	journal := newFakeJournal()
+	journal.operations["op"] = sentryapi.Operation{
+		Key: "op", Kind: "EnsureAlert", LocalResource: "project/rule",
+		IdempotencyHash: "old", Phase: sentryapi.OperationSubmitted, Revision: 2,
+	}
+	auditSink := &fakeAudit{}
+	authorized := false
+	applied := false
+	err := runMutation(context.Background(), journal, mutation{
+		Key: "op", Kind: "EnsureAlert", LocalResource: "project/rule", Hash: "new",
+		Audit: auditSink, Action: audit.ActionEnsure, AllowSupersede: true,
+		Authorize: func(context.Context) error { authorized = true; return nil },
+		Apply:     func(context.Context) error { applied = true; return nil },
+		Verify:    func(context.Context) (bool, error) { return applied, nil },
+	})
+	if err != nil || !authorized || !applied {
+		t.Fatalf("owned modern ensure was not superseded: err=%v authorized=%v applied=%v", err, authorized, applied)
+	}
+	operation := journal.operations["op"]
+	if operation.IdempotencyHash != "new" || operation.Phase != sentryapi.OperationVerified || operation.Revision != 5 {
+		t.Fatalf("superseded operation=%#v", operation)
+	}
+	if got := auditSink.outcomes(); !reflect.DeepEqual(got, []string{"started/JournalSubmitted", "succeeded/MutationVerified"}) {
+		t.Fatalf("unexpected audit events: %v", got)
+	}
+}
+
+func TestDefinitivelyRejectedMutationClosesFailedIntentAndAcceptsCorrection(t *testing.T) {
+	journal := newFakeJournal()
+	auditSink := &fakeAudit{}
+	applyCalls := 0
+	firstErr := runMutation(context.Background(), journal, mutation{
+		Key: "op", Kind: "EnsureAlert", LocalResource: "project/rule", Hash: "old",
+		Audit: auditSink, Action: audit.ActionEnsure,
+		Authorize: func(context.Context) error { return nil },
+		Apply: func(context.Context) error {
+			applyCalls++
+			return &sentryapi.APIError{Kind: sentryapi.ErrorInvalid, StatusCode: 400, Operation: "create-legacy-alert"}
+		},
+		Verify: func(context.Context) (bool, error) { return false, nil },
+	})
+	if firstErr == nil {
+		t.Fatal("definitive API rejection was not returned")
+	}
+	if operation := journal.operations["op"]; operation.Phase != sentryapi.OperationFailed || operation.Revision != 3 {
+		t.Fatalf("definitive rejection operation = %#v, want Failed revision 3", operation)
+	}
+
+	secondErr := runMutation(context.Background(), journal, mutation{
+		Key: "op", Kind: "EnsureAlert", LocalResource: "project/rule", Hash: "new",
+		Audit: auditSink, Action: audit.ActionEnsure,
+		Authorize: func(context.Context) error { return nil },
+		Apply:     func(context.Context) error { applyCalls++; return nil },
+		Verify:    func(context.Context) (bool, error) { return true, nil },
+	})
+	if secondErr != nil {
+		t.Fatalf("corrected intent was blocked: %v", secondErr)
+	}
+	if operation := journal.operations["op"]; operation.Phase != sentryapi.OperationVerified || operation.IdempotencyHash != "new" {
+		t.Fatalf("corrected operation = %#v, want Verified new intent", operation)
+	}
+	if applyCalls != 2 {
+		t.Fatalf("apply calls = %d, want one rejected and one corrected", applyCalls)
+	}
+}
+
+func TestAuthorizationFailureClosesFailedIntent(t *testing.T) {
+	journal := newFakeJournal()
+	applied := false
+	err := runMutation(context.Background(), journal, mutation{
+		Key: "op", Kind: "UpdateAlert", LocalResource: "project/rule", Hash: "same",
+		Audit: &fakeAudit{}, Action: audit.ActionUpdate,
+		Authorize: func(context.Context) error { return errors.New("authorization changed") },
+		Apply:     func(context.Context) error { applied = true; return nil },
+		Verify:    func(context.Context) (bool, error) { return false, nil },
+	})
+	if err == nil || applied {
+		t.Fatalf("authorization failure err=%v applied=%v", err, applied)
+	}
+	if operation := journal.operations["op"]; operation.Phase != sentryapi.OperationFailed {
+		t.Fatalf("authorization failure operation = %#v, want Failed", operation)
 	}
 }
 

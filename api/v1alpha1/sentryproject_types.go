@@ -600,6 +600,9 @@ type ProjectSettings struct {
 
 	// +optional
 	Notifications *ProjectNotificationSettings `json:"notifications,omitempty"`
+
+	// +optional
+	Security *ProjectSecuritySettings `json:"security,omitempty"`
 }
 
 // ProjectNotificationSettings contains project-wide email formatting and digest defaults.
@@ -618,6 +621,27 @@ type ProjectNotificationSettings struct {
 	// +kubebuilder:validation:Maximum=60
 	// +optional
 	MaximumDigestMinutes *int32 `json:"maximumDigestMinutes,omitempty"`
+}
+
+// ProjectSecuritySettings owns the project-level token used to authenticate inbound
+// security reports and the TLS verification switch used by outbound integrations. Token
+// material is read only from the namespace-local sentry-project-inputs Secret.
+type ProjectSecuritySettings struct {
+	// TokenSecretRef selects the security token value without placing it in the CR, status,
+	// logs, or protected controller state.
+	// +optional
+	TokenSecretRef *SecretKeyReference `json:"tokenSecretRef,omitempty"`
+
+	// TokenHeader is the inbound HTTP header carrying the security token. An explicit empty
+	// string clears the custom header and restores Sentry's default behavior.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^$|^[A-Za-z0-9_-]+$`
+	// +optional
+	TokenHeader *string `json:"tokenHeader,omitempty"`
+
+	// VerifySSL controls certificate verification for outbound webhooks and service hooks.
+	// +optional
+	VerifySSL *bool `json:"verifySSL,omitempty"`
 }
 
 // SlackDestination selects a Slack channel by readable names.
@@ -1237,6 +1261,12 @@ type AlertStatus struct {
 
 	// +kubebuilder:validation:MaxLength=64
 	Reason string `json:"reason"`
+
+	// Message explains the safe, actionable failure without including response bodies,
+	// credentials, protected external identities, or other Secret data.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // +kubebuilder:object:root=true

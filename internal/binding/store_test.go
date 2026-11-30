@@ -360,25 +360,83 @@ func TestOperationJournalRejectsUnsafeTransitions(t *testing.T) {
 	if err := store.CompareAndSwap(context.Background(), 2, replacedIntent); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("Submitted hash replacement: %v", err)
 	}
+	supersedingPlan := submitted
+	supersedingPlan.Phase = sentryapi.OperationPlanned
+	supersedingPlan.IdempotencyHash = strings.Repeat("b", 64)
+	supersedingPlan.Revision = 3
+	if err := store.CompareAndSwap(context.Background(), 2, supersedingPlan); err != nil {
+		t.Fatalf("Submitted -> superseding Planned: %v", err)
+	}
+	supersedingSubmitted := supersedingPlan
+	supersedingSubmitted.Phase = sentryapi.OperationSubmitted
+	supersedingSubmitted.Revision = 4
+	if err := store.CompareAndSwap(context.Background(), 3, supersedingSubmitted); err != nil {
+		t.Fatalf("superseding Planned -> Submitted: %v", err)
+	}
+
+	// Continue transition tests from the superseding submitted intent.
+	submitted = supersedingSubmitted
 	verified := submitted
 	verified.Phase = sentryapi.OperationVerified
-	verified.Revision = 3
-	if err := store.CompareAndSwap(context.Background(), 2, verified); err != nil {
+	verified.Revision = 5
+	if err := store.CompareAndSwap(context.Background(), 4, verified); err != nil {
 		t.Fatalf("Submitted -> Verified: %v", err)
 	}
 
 	next := verified
 	next.IdempotencyHash = strings.Repeat("b", 64)
 	next.Phase = sentryapi.OperationPlanned
-	next.Revision = 4
-	if err := store.CompareAndSwap(context.Background(), 3, next); err != nil {
+	next.Revision = 6
+	if err := store.CompareAndSwap(context.Background(), 5, next); err != nil {
 		t.Fatalf("Verified -> new Planned: %v", err)
 	}
 	invalidPhase := next
 	invalidPhase.Phase = sentryapi.OperationPhase("NativeUnknown")
-	invalidPhase.Revision = 5
-	if err := store.CompareAndSwap(context.Background(), 4, invalidPhase); !errors.Is(err, ErrInvalidRecord) {
+	invalidPhase.Revision = 7
+	if err := store.CompareAndSwap(context.Background(), 6, invalidPhase); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("unknown operation phase: %v", err)
+	}
+}
+
+func TestPruneVerifiedOperationsKeepsCurrentAndUncertainJournals(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ctx := context.Background()
+	prefix := "client-keys:create:company:checkout:browser:"
+	write := func(key string, phase sentryapi.OperationPhase) {
+		t.Helper()
+		operation := sentryapi.Operation{Key: key, Kind: "CreateClientKey", LocalResource: "checkout/browser", IdempotencyHash: "abcd", Phase: sentryapi.OperationPlanned, Revision: 1}
+		if err := store.CompareAndSwap(ctx, 0, operation); err != nil {
+			t.Fatal(err)
+		}
+		if phase == sentryapi.OperationPlanned {
+			return
+		}
+		operation.Phase, operation.Revision = sentryapi.OperationSubmitted, 2
+		if err := store.CompareAndSwap(ctx, 1, operation); err != nil {
+			t.Fatal(err)
+		}
+		if phase == sentryapi.OperationSubmitted {
+			return
+		}
+		operation.Phase, operation.Revision = sentryapi.OperationVerified, 3
+		if err := store.CompareAndSwap(ctx, 2, operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(prefix+"1", sentryapi.OperationVerified)
+	write(prefix+"2", sentryapi.OperationVerified)
+	write(prefix+"3", sentryapi.OperationSubmitted)
+	if err := store.PruneVerifiedOperations(ctx, prefix, []string{prefix + "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Load(ctx, prefix+"1"); err != nil || found {
+		t.Fatalf("obsolete journal found=%t err=%v", found, err)
+	}
+	for _, key := range []string{prefix + "2", prefix + "3"} {
+		if _, found, err := store.Load(ctx, key); err != nil || !found {
+			t.Fatalf("retained journal %s found=%t err=%v", key, found, err)
+		}
 	}
 }
 

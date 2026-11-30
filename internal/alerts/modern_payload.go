@@ -229,7 +229,7 @@ func (a *ModernHTTPAdapter) actionFilters(ctx context.Context, organization stri
 			return nil, err
 		}
 		if status != "triggered" {
-			priority, ok := map[string]int{"resolved": 0, "medium": 50, "high": 75}[status]
+			priority, ok := map[string]int{"resolved": 1, "medium": 50, "high": 75}[status]
 			if !ok {
 				return nil, ErrModernInvalidState
 			}
@@ -244,6 +244,12 @@ func (a *ModernHTTPAdapter) actionFilters(ctx context.Context, organization stri
 		logic := "all"
 		if desired.Issue != nil && desired.Issue.FilterMatch != "" {
 			logic = desired.Issue.FilterMatch
+		}
+		if status == "resolved" {
+			// Sentry classifies issue_resolution_change as a workflow trigger,
+			// even when it is used to select a resolved notification action.
+			// Trigger condition groups are accepted only with any-short logic.
+			logic = "any-short"
 		}
 		result = append(result, modernActionFilter{LogicType: logic, Conditions: conditions, Actions: grouped[status]})
 	}

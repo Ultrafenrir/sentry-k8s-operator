@@ -1148,6 +1148,41 @@ spec:
                         maxItems: 64
                         type: array
                     type: object
+                  security:
+                    description: |-
+                      ProjectSecuritySettings owns the project-level token used to authenticate inbound
+                      security reports and the TLS verification switch used by outbound integrations. Token
+                      material is read only from the namespace-local sentry-project-inputs Secret.
+                    properties:
+                      tokenHeader:
+                        description: |-
+                          TokenHeader is the inbound HTTP header carrying the security token. An explicit empty
+                          string clears the custom header and restores Sentry's default behavior.
+                        maxLength: 64
+                        pattern: ^$|^[A-Za-z0-9_-]+$
+                        type: string
+                      tokenSecretRef:
+                        description: |-
+                          TokenSecretRef selects the security token value without placing it in the CR, status,
+                          logs, or protected controller state.
+                        properties:
+                          key:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          name:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                      verifySSL:
+                        description: VerifySSL controls certificate verification for
+                          outbound webhooks and service hooks.
+                        type: boolean
+                    type: object
                   symbolication:
                     description: |-
                       SymbolicationSettings owns portable native symbolication controls. An explicit empty
@@ -1399,6 +1434,12 @@ spec:
                 additionalProperties:
                   description: AlertStatus is the safe status of one local alert key.
                   properties:
+                    message:
+                      description: |-
+                        Message explains the safe, actionable failure without including response bodies,
+                        credentials, protected external identities, or other Secret data.
+                      maxLength: 1024
+                      type: string
                     reason:
                       maxLength: 64
                       type: string

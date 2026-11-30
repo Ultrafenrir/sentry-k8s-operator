@@ -48,26 +48,30 @@ func (a *HTTPAdapter) UpdateFilter(ctx context.Context, organization, projectSlu
 
 func (a *HTTPAdapter) GetProjectState(ctx context.Context, organization, projectSlug string) (ProjectState, error) {
 	var response struct {
-		ScrubData            *bool          `json:"dataScrubber"`
-		ScrubDefaults        *bool          `json:"dataScrubberDefaults"`
-		ScrubIPAddresses     *bool          `json:"scrubIPAddresses"`
-		SensitiveFields      *[]string      `json:"sensitiveFields"`
-		SafeFields           *[]string      `json:"safeFields"`
-		ResolveAge           *int64         `json:"resolveAge"`
-		DefaultEnvironment   *string        `json:"defaultEnvironment"`
-		StoreCrashReports    *int32         `json:"storeCrashReports"`
-		ScrapeJavaScript     *bool          `json:"scrapeJavaScript"`
-		AllowedDomains       *[]string      `json:"allowedDomains"`
-		RelayPIIConfig       *string        `json:"relayPiiConfig"`
-		GroupingEnhancements *string        `json:"groupingEnhancements"`
-		FingerprintingRules  *string        `json:"fingerprintingRules"`
-		BuiltinSymbolSources *[]string      `json:"builtinSymbolSources"`
-		ReleaseAutoCreation  *bool          `json:"sentry:release-auto-creation"`
-		SubjectPrefix        *string        `json:"subjectPrefix"`
-		SubjectTemplate      *string        `json:"subjectTemplate"`
-		DigestsMinDelay      *int32         `json:"digestsMinDelay"`
-		DigestsMaxDelay      *int32         `json:"digestsMaxDelay"`
-		Options              map[string]any `json:"options"`
+		ScrubData                 *bool          `json:"dataScrubber"`
+		ScrubDefaults             *bool          `json:"dataScrubberDefaults"`
+		ScrubIPAddresses          *bool          `json:"scrubIPAddresses"`
+		SensitiveFields           *[]string      `json:"sensitiveFields"`
+		SafeFields                *[]string      `json:"safeFields"`
+		ResolveAge                *int64         `json:"resolveAge"`
+		DefaultEnvironment        *string        `json:"defaultEnvironment"`
+		StoreCrashReports         *int32         `json:"storeCrashReports"`
+		ScrapeJavaScript          *bool          `json:"scrapeJavaScript"`
+		AllowedDomains            *[]string      `json:"allowedDomains"`
+		RelayPIIConfig            *string        `json:"relayPiiConfig"`
+		GroupingEnhancements      *string        `json:"groupingEnhancements"`
+		FingerprintingRules       *string        `json:"fingerprintingRules"`
+		BuiltinSymbolSources      *[]string      `json:"builtinSymbolSources"`
+		ReleaseAutoCreation       *bool          `json:"enableAutoReleaseCreation"`
+		LegacyReleaseAutoCreation *bool          `json:"sentry:release-auto-creation"`
+		SubjectPrefix             *string        `json:"subjectPrefix"`
+		SubjectTemplate           *string        `json:"subjectTemplate"`
+		SecurityToken             *string        `json:"securityToken"`
+		SecurityTokenHeader       *string        `json:"securityTokenHeader"`
+		VerifySSL                 *bool          `json:"verifySSL"`
+		DigestsMinDelay           *int32         `json:"digestsMinDelay"`
+		DigestsMaxDelay           *int32         `json:"digestsMaxDelay"`
+		Options                   map[string]any `json:"options"`
 	}
 	headers, err := a.Client.DoJSON(ctx, sentryapi.Request{
 		Method:    http.MethodGet,
@@ -77,6 +81,10 @@ func (a *HTTPAdapter) GetProjectState(ctx context.Context, organization, project
 	}, &response)
 	if err != nil {
 		return ProjectState{}, err
+	}
+	releaseAutoCreation := response.ReleaseAutoCreation
+	if releaseAutoCreation == nil {
+		releaseAutoCreation = response.LegacyReleaseAutoCreation
 	}
 	return ProjectState{
 		ScrubData:            response.ScrubData,
@@ -93,9 +101,12 @@ func (a *HTTPAdapter) GetProjectState(ctx context.Context, organization, project
 		GroupingEnhancements: response.GroupingEnhancements,
 		FingerprintingRules:  response.FingerprintingRules,
 		BuiltinSymbolSources: response.BuiltinSymbolSources,
-		ReleaseAutoCreation:  response.ReleaseAutoCreation,
+		ReleaseAutoCreation:  releaseAutoCreation,
 		SubjectPrefix:        response.SubjectPrefix,
 		SubjectTemplate:      response.SubjectTemplate,
+		SecurityToken:        response.SecurityToken,
+		SecurityTokenHeader:  response.SecurityTokenHeader,
+		VerifySSL:            response.VerifySSL,
 		DigestsMinDelay:      response.DigestsMinDelay,
 		DigestsMaxDelay:      response.DigestsMaxDelay,
 		Options:              response.Options,

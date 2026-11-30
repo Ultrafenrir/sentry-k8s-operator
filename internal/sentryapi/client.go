@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -363,7 +364,25 @@ func timeoutOrTransport(operation string, err error) *APIError {
 			kind = ErrorTimeout
 		}
 	}
-	return &APIError{Kind: kind, Operation: safeOperation(operation)}
+	return &APIError{Kind: kind, Operation: safeOperation(operation), TransportCause: classifyTransportCause(err), underlying: err}
+}
+
+func classifyTransportCause(err error) TransportCause {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return TransportCauseDNS
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostnameError x509.HostnameError
+	var certificateInvalid x509.CertificateInvalidError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostnameError) || errors.As(err, &certificateInvalid) {
+		return TransportCauseTLSCertificate
+	}
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) || strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") {
+		return TransportCauseTLSHandshake
+	}
+	return TransportCauseUnknown
 }
 
 func safeOperation(operation string) string {

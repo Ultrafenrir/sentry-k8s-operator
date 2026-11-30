@@ -56,6 +56,13 @@ func TestMergeRejectsCrossOwnershipTargetReference(t *testing.T) {
 	if _, err := Merge(project, policy); !errors.Is(err, ErrTargetNotFound) {
 		t.Fatalf("error=%v", err)
 	}
+	policy.Spec.Alerts = map[string]sentryv1alpha1.AlertSpec{"typed-policy-alert": {
+		Issue:   &sentryv1alpha1.IssueAlertSpec{Triggers: []sentryv1alpha1.IssueTrigger{{Type: "first-seen"}}},
+		Actions: []sentryv1alpha1.AlertAction{{Destination: "slack/local"}},
+	}}
+	if _, err := Merge(project, policy); !errors.Is(err, ErrTargetNotFound) {
+		t.Fatalf("typed action cross-scope error=%v", err)
+	}
 }
 
 func TestMergeManyRetainsOrderAndRejectsCrossPolicyConflicts(t *testing.T) {

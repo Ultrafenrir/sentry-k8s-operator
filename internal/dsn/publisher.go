@@ -35,6 +35,8 @@ var (
 	ErrAuthorization  = errors.New("DSN output authorization changed before write")
 )
 
+const dsnManagedByLabel = "sentryconfiguration.io/dsn-output"
+
 type Phase string
 
 const (
@@ -78,7 +80,7 @@ func (p *Publisher) ensureKey(ctx context.Context, project *sentryv1alpha1.Sentr
 			return ErrAuthorization
 		}
 		secret = &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: project.Namespace, Name: sentryv1alpha1.DSNSecretName},
+			ObjectMeta: metav1.ObjectMeta{Namespace: project.Namespace, Name: sentryv1alpha1.DSNSecretName, Labels: map[string]string{dsnManagedByLabel: "true"}},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{project.Name: []byte(value)},
 		}
@@ -132,5 +134,12 @@ func (p *Publisher) deleteKey(ctx context.Context, project *sentryv1alpha1.Sentr
 	}
 	base := secret.DeepCopy()
 	delete(secret.Data, project.Name)
+	if len(secret.Data) == 0 && secret.Labels[dsnManagedByLabel] == "true" {
+		resourceVersion := secret.ResourceVersion
+		if err := p.Client.Delete(ctx, secret, client.Preconditions{ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		return nil
+	}
 	return p.Client.Patch(ctx, secret, client.MergeFrom(base))
 }

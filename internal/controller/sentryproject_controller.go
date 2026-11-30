@@ -23,12 +23,14 @@ import (
 	"slices"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -120,9 +122,10 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	started := time.Now()
 	resource := &sentryconfigurationv1alpha1.SentryProject{}
 	resourceFound := false
+	var readyBefore *metav1.Condition
 	defer func() {
 		r.Metrics.ObserveReconcile(controllerProject, reconcileResult, reconcileErr, time.Since(started))
-		logProjectReconcile(logf.FromContext(ctx), req, resource, resourceFound, reconcileResult, reconcileErr)
+		logProjectReconcile(logf.FromContext(ctx), req, resource, resourceFound, readyBefore, reconcileResult, reconcileErr)
 	}()
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -131,6 +134,7 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	resourceFound = true
+	readyBefore = copyCondition(meta.FindStatusCondition(resource.Status.Conditions, "Ready"))
 	if r.Registry == nil || r.Bindings == nil || r.ManagedBy == "" {
 		return ctrl.Result{}, fmt.Errorf("project runtime is not configured")
 	}
@@ -185,6 +189,9 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return r.reportAlertPolicyFailure(ctx, resource, reasonForAlertPolicyError(err))
 	}
+	if err := validation.Project(effectiveResource.Spec); err != nil {
+		return r.reportFailure(ctx, resource, "AlertPolicyInvalid", "The effective alert policy is invalid: "+err.Error())
+	}
 	if err := validation.ProjectCompatibility(effectiveResource.Spec, profile); err != nil {
 		return r.reportFailure(ctx, resource, "AlertPolicyIncompatible", "The effective alert policy is incompatible with the selected connection: "+err.Error())
 	}
@@ -194,7 +201,18 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		Connection:     connection.Spec,
 	})
 	if err != nil {
-		return r.reportFailure(ctx, resource, reasonForError(err), "Project reconciliation is safely blocked; no unverified mutation was performed.")
+		failure := classifyProjectReconcileFailure(err, resource.Spec.Team)
+		if !conditionAlreadyReported(resource.Status.Conditions, resource.Generation, failure.reason, failure.message) {
+			logf.FromContext(ctx).Error(errors.New("Sentry project operation failed"), "SentryProject cannot reach the requested state",
+				"project", req.NamespacedName.String(),
+				"reason", failure.reason,
+				"operation", failure.operation,
+				"errorKind", failure.errorKind,
+				"httpStatus", failure.httpStatus,
+				"requestID", failure.requestID,
+			)
+		}
+		return r.reportFailure(ctx, resource, failure.reason, failure.message)
 	}
 	if result.AccessMode == binding.AccessManage && (connection.Spec.Ownership == nil || connection.Spec.Ownership.Role == sentryconfigurationv1alpha1.ConnectionRoleActive) {
 		resource.Status.EffectiveRole = string(sentryconfigurationv1alpha1.ProjectRoleActive)
@@ -211,7 +229,7 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	dsnErr := err
 	settingsResult := r.reconcileSettings(ctx, resource, connection, apiClient, result)
 	settingsErr := settingsResult.Err()
-	issueOwnershipResult := r.reconcileIssueOwnership(ctx, resource, connection, apiClient, result, projectAccessErr)
+	issueOwnershipResult := r.reconcileIssueOwnership(ctx, resource, connection, apiClient, result, projectAccessResult)
 	issueOwnershipErr := issueOwnershipResult.Err
 	destinationResult := r.reconcileDestinations(ctx, effectiveResource, connection, apiClient, result, application)
 	alertResult := r.reconcileAlerts(ctx, effectiveResource, connection, apiClient, result, destinationCleanupKeys(destinationResult), application)
@@ -333,8 +351,13 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	readyMessage := "Project identity, access mode and all applicable components are verified."
 	if !ready {
 		readyStatus = metav1.ConditionFalse
-		readyReason = "ComponentNotReady"
-		readyMessage = "One or more applicable components are not ready; verified components were preserved."
+		if blocker := firstProjectComponentBlocker(resource.Status.Conditions); blocker != nil {
+			readyReason = blocker.Reason
+			readyMessage = blocker.Message
+		} else {
+			readyReason = "ComponentNotReady"
+			readyMessage = "One or more applicable components are not ready; verified components were preserved."
+		}
 	}
 	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
 		Type:               "Ready",
@@ -351,6 +374,19 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: jitterDuration(30 * time.Second)}, nil
 	}
 	return ctrl.Result{RequeueAfter: jitterDuration(projectDriftReconcileInterval)}, nil
+}
+
+func firstProjectComponentBlocker(conditions []metav1.Condition) *metav1.Condition {
+	for _, conditionType := range []string{
+		"AlertPolicyReady", "DSNReady", "ClientKeysReady", "SymbolSourcesReady", "CodeMappingsReady",
+		"SettingsReady", "IssueOwnershipReady", "GrantAccessReady", "NotificationTargetsReady", "AlertsReady",
+	} {
+		condition := meta.FindStatusCondition(conditions, conditionType)
+		if condition != nil && condition.Status == metav1.ConditionFalse {
+			return condition
+		}
+	}
+	return nil
 }
 
 func (r *SentryProjectReconciler) reconcileDelete(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject) (ctrl.Result, error) {
@@ -388,6 +424,16 @@ func (r *SentryProjectReconciler) reconcileDelete(ctx context.Context, resource 
 	}
 	if !result.Complete {
 		return ctrl.Result{RequeueAfter: jitterDuration(10 * time.Second)}, nil
+	}
+	if result.Retained && resource.Spec.Lifecycle.OnDelete == sentryconfigurationv1alpha1.OnDeleteDeleteProject {
+		logf.FromContext(ctx).Info("SentryProject finalizer released without a remote delete",
+			"project", client.ObjectKeyFromObject(resource).String(),
+			"reason", "RemoteDeletionSkipped",
+			"remoteMutation", false,
+		)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(resource, nil, corev1.EventTypeWarning, "RemoteDeletionSkipped", "FinalizerReleased", "The Kubernetes resource was deleted, but no Sentry project was deleted because remote ownership was never verified.")
+		}
 	}
 	return ctrl.Result{}, r.removeFinalizer(ctx, resource)
 }
@@ -611,12 +657,24 @@ func setProjectOwnershipStatus(project *sentryconfigurationv1alpha1.SentryProjec
 func (r *SentryProjectReconciler) reportFailure(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject, reason, message string) (ctrl.Result, error) {
 	base := resource.DeepCopy()
 	resource.Status.ObservedGeneration = resource.Generation
+	projectStatus := metav1.ConditionFalse
+	projectReason := reason
+	projectMessage := message
+	if reason == string(projectruntime.ReasonPrimaryTeamImmutable) || reason == "SpecInvalid" && meta.IsStatusConditionTrue(base.Status.Conditions, "ProjectReady") {
+		projectStatus = metav1.ConditionTrue
+		projectReason = "ProjectVerified"
+		if reason == string(projectruntime.ReasonPrimaryTeamImmutable) {
+			projectMessage = "Project identity, access mode and ownership evidence remain verified; the requested primary-team change was not applied."
+		} else {
+			projectMessage = "Project identity, access mode and ownership evidence remain verified; the invalid desired specification was not applied."
+		}
+	}
 	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
 		Type:               "ProjectReady",
-		Status:             metav1.ConditionFalse,
+		Status:             projectStatus,
 		ObservedGeneration: resource.Generation,
-		Reason:             reason,
-		Message:            message,
+		Reason:             projectReason,
+		Message:            projectMessage,
 	})
 	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
 		Type:               "Ready",
@@ -633,6 +691,102 @@ func (r *SentryProjectReconciler) reportFailure(ctx context.Context, resource *s
 		emitConditionChangesObserved(r.Recorder, r.Metrics, controllerProject, resource, base.Status.Conditions, resource.Status.Conditions)
 	}
 	return ctrl.Result{RequeueAfter: jitterDuration(30 * time.Second)}, nil
+}
+
+type projectReconcileFailure struct {
+	reason     string
+	message    string
+	operation  string
+	errorKind  sentryapi.ErrorKind
+	httpStatus int
+	requestID  string
+}
+
+func classifyProjectReconcileFailure(err error, team string) projectReconcileFailure {
+	failure := projectReconcileFailure{
+		reason:  reasonForError(err),
+		message: "Project reconciliation is blocked. Inspect the reason and safe Sentry API fields in the operator log.",
+	}
+	var projectErr *projectruntime.Error
+	if errors.As(err, &projectErr) {
+		switch projectErr.Reason {
+		case projectruntime.ReasonCreationOutcomeUnknown:
+			failure.message = "Sentry did not return a verifiable result after the project create request. The operator will check for the project and retry safely with the same unique slug if it is still absent."
+		case projectruntime.ReasonProjectAlreadyExists:
+			failure.message = "A Sentry project with this slug already exists but is not owned by this resource. Choose Reject, Standby, or guarded Adopt in the SentryConnection projectManagement policy."
+		case projectruntime.ReasonOwnershipConflict:
+			failure.message = "Another Kubernetes resource already holds the protected manager claim for this Sentry project slug."
+		case projectruntime.ReasonOwnershipLost:
+			failure.message = "The remote project identity or ownership evidence no longer matches protected controller state. No mutation was performed."
+		case projectruntime.ReasonConnectionStandby, projectruntime.ReasonProjectStandby:
+			failure.message = "The selected connection or project is in read-only standby mode; an Active owner is required for mutation."
+		case projectruntime.ReasonRevisionFenced, projectruntime.ReasonRevisionConflict:
+			failure.message = "Regional ownership revision fencing blocked this mutation. Verify the active region and monotonically increasing revision."
+		case projectruntime.ReasonExternalDeleted:
+			failure.message = "The previously managed Sentry project no longer exists. The operator will not silently recreate an object with a protected identity."
+		case projectruntime.ReasonPrimaryTeamImmutable:
+			failure.message = "spec.team cannot be changed after Sentry project ownership was verified. Restore the original team; use spec.grantAccess.teams for additional team access."
+		case projectruntime.ReasonInvalidState:
+			failure.message = "Protected project state or the requested ownership transition is invalid. Inspect the project audit log before retrying."
+		}
+		if projectErr.Reason == projectruntime.ReasonCreationOutcomeUnknown {
+			var apiErr *sentryapi.APIError
+			if sentryapi.AsAPIError(err, &apiErr) {
+				failure.operation = apiErr.Operation
+				failure.errorKind = apiErr.Kind
+				failure.httpStatus = apiErr.StatusCode
+				failure.requestID = apiErr.RequestID
+			}
+			return failure
+		}
+	}
+
+	var apiErr *sentryapi.APIError
+	if !sentryapi.AsAPIError(err, &apiErr) {
+		return failure
+	}
+	failure.operation = apiErr.Operation
+	failure.errorKind = apiErr.Kind
+	failure.httpStatus = apiErr.StatusCode
+	failure.requestID = apiErr.RequestID
+	switch apiErr.Kind {
+	case sentryapi.ErrorUnauthorized:
+		failure.reason = "ProjectCredentialsRejected"
+		failure.message = "Sentry rejected the API token with HTTP 401 during " + apiErr.Operation + ". Replace the token in the SentryConnection Secret."
+	case sentryapi.ErrorPermissionDenied:
+		failure.reason = "ProjectPermissionDenied"
+		failure.message = "Sentry denied " + apiErr.Operation + " with HTTP 403. Grant Project Read & Write to the Internal Integration token and verify access to the configured team."
+	case sentryapi.ErrorNotFound:
+		if apiErr.Operation == "create-project" {
+			failure.reason = "ProjectTeamNotFoundOrInaccessible"
+			failure.message = fmt.Sprintf("Sentry returned HTTP 404 while creating the project under team %q. Verify spec.team, Team Read, and Project Read & Write permissions.", team)
+		} else {
+			failure.reason = "SentryObjectNotFound"
+			failure.message = "Sentry returned HTTP 404 during " + apiErr.Operation + ". Verify the organization, project slug, team, and token access."
+		}
+	case sentryapi.ErrorInvalid:
+		failure.reason = "ProjectRequestRejected"
+		failure.message = "Sentry rejected " + apiErr.Operation + fmt.Sprintf(" with HTTP %d. Verify the declared team, platform, display name, and compatibility profile.", apiErr.StatusCode)
+	case sentryapi.ErrorConflict:
+		failure.reason = "ProjectCreationConflict"
+		failure.message = "Sentry reported a conflict during " + apiErr.Operation + ". Verify whether the project slug was created concurrently and inspect its ownership before retrying."
+	case sentryapi.ErrorRateLimited:
+		failure.reason = "SentryRateLimited"
+		failure.message = "Sentry rate-limited " + apiErr.Operation + " with HTTP 429. The operator will retry automatically."
+	case sentryapi.ErrorServer:
+		failure.reason = "SentryServerError"
+		failure.message = fmt.Sprintf("Sentry returned HTTP %d during %s. The operator will retry without assuming the mutation failed.", apiErr.StatusCode, apiErr.Operation)
+	case sentryapi.ErrorTimeout:
+		failure.reason = "SentryTimeout"
+		failure.message = "The Sentry API timed out during " + apiErr.Operation + ". Verify network health and inspect Sentry before retrying a mutation."
+	case sentryapi.ErrorTransport:
+		failure.reason = "SentryUnreachable"
+		failure.message = "The Sentry API could not be reached during " + apiErr.Operation + ". Verify URL, DNS, routing, TLS trust, and proxies."
+	case sentryapi.ErrorDecode:
+		failure.reason = "InvalidSentryResponse"
+		failure.message = "Sentry returned an incompatible or incomplete response during " + apiErr.Operation + ". Verify the selected compatibility profile."
+	}
+	return failure
 }
 
 func (r *SentryProjectReconciler) removeFinalizer(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject) error {
@@ -688,7 +842,7 @@ func (r *SentryProjectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("index projects by alert policy: %w", err)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sentryconfigurationv1alpha1.SentryProject{}).
+		For(&sentryconfigurationv1alpha1.SentryProject{}, builder.WithPredicates(primaryResourcePredicate())).
 		Watches(&sentryconfigurationv1alpha1.SentryConnection{}, handler.EnqueueRequestsFromMapFunc(r.projectsForConnection)).
 		Watches(&sentryconfigurationv1alpha1.SentryAlertPolicy{}, handler.EnqueueRequestsFromMapFunc(r.projectsForAlertPolicy)).
 		Named("sentryproject").
@@ -696,6 +850,10 @@ func (r *SentryProjectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func reasonForError(err error) string {
+	var ownershipTeamErr *issueOwnershipTeamUnavailableError
+	if errors.As(err, &ownershipTeamErr) {
+		return "IssueOwnershipTeamUnavailable"
+	}
 	if errors.Is(err, errSymbolSourceSecret) {
 		return "SymbolSourceSecretUnavailable"
 	}
@@ -729,6 +887,24 @@ func reasonForError(err error) string {
 	if errors.Is(err, clientkeyruntime.ErrVerification) {
 		return "ClientKeyVerificationFailed"
 	}
+	if errors.Is(err, codemappingruntime.ErrInvalidInput) {
+		return "CodeMappingInvalid"
+	}
+	if errors.Is(err, codemappingruntime.ErrCatalogMissing) {
+		return "CodeMappingCatalogMissing"
+	}
+	if errors.Is(err, codemappingruntime.ErrOwnershipLost) {
+		return "CodeMappingOwnershipLost"
+	}
+	if errors.Is(err, codemappingruntime.ErrExternalMissing) {
+		return "CodeMappingMissing"
+	}
+	if errors.Is(err, codemappingruntime.ErrRecoveryPending) {
+		return "CodeMappingRecoveryPending"
+	}
+	if errors.Is(err, codemappingruntime.ErrVerification) {
+		return "CodeMappingVerificationFailed"
+	}
 	if errors.Is(err, dsn.ErrKeyAmbiguous) {
 		return "DSNKeyAmbiguous"
 	}
@@ -737,6 +913,9 @@ func reasonForError(err error) string {
 	}
 	if errors.Is(err, dsn.ErrInvalidKeyName) {
 		return "DSNKeyNameInvalid"
+	}
+	if errors.Is(err, dsn.ErrInvalidDSN) {
+		return "DSNInvalid"
 	}
 	if errors.Is(err, dsn.ErrPinnedKeyLost) {
 		return "DSNKeyRevoked"
@@ -749,6 +928,9 @@ func reasonForError(err error) string {
 	}
 	if errors.Is(err, settingsruntime.ErrInvalidDesiredState) {
 		return "SettingsInvalid"
+	}
+	if errors.Is(err, settingsruntime.ErrInvalidSecurityToken) {
+		return "SecurityTokenInvalid"
 	}
 	if errors.Is(err, settingsruntime.ErrUnsupportedFilter) {
 		return "SettingsUnsupported"
@@ -805,7 +987,7 @@ func reasonForError(err error) string {
 	if apierrors.IsNotFound(err) {
 		return "ReferenceNotFound"
 	}
-	return "TemporaryFailure"
+	return "ReconcileError"
 }
 
 func containsString(values []string, wanted string) bool {
