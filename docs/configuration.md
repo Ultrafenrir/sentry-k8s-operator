@@ -580,9 +580,11 @@ symbolSources:
 ```
 
 Layouts are `native`, `symstore`, `symstore_index2`, `ssqp`, `unified`, or `debuginfod`; casing is
-`default`, `uppercase`, or `lowercase`. S3 requires `bucket`, AWS `region`, optional `prefix`, and
-two Secret key references. GCS requires `bucket`, `clientEmail`, optional `prefix`, and a private-key
-Secret reference. Every reference must point into the fixed `sentry-project-inputs` Secret.
+`default`, `uppercase`, or `lowercase`. S3 requires `bucket`, AWS `region`, optional `prefix`,
+`accessKeySecretRef`, and `secretKeySecretRef`. GCS requires `bucket`, `clientEmail`, optional
+`prefix`, and `privateKeySecretRef`. HTTP basic authentication uses `passwordSecretRef`. Every
+reference must point into the fixed `sentry-project-inputs` Secret and contains only `name` and
+`key`; credential values never enter the custom resource.
 
 ### Team ownership and source mappings
 
@@ -798,6 +800,24 @@ status contain bounded state and reason values but never external IDs or credent
 | `SentryProject` | `Ready=True`, reason `ProjectVerified`; separate `ProjectReady=True` | Component conditions and bounded child maps identify the exact failing setting, target, rule, key, source, or mapping. |
 | `SentryCronMonitor` | `Ready=True`, reason `MonitorReady` | `status.externalURL` is set only after verified remote read-back. |
 | `SentryUptimeMonitor` | `Ready=True`, reason `MonitorReady` | The same verified read-back contract as Cron; legacy profiles return `SpecIncompatible` before mutation. |
+
+### Public status fields
+
+Status is observed output and must not be copied into desired manifests. All kinds expose
+`status.observedGeneration` and `status.conditions`; compare the observed generation with
+`metadata.generation` before interpreting a condition.
+
+| Kind | Additional safe status fields |
+| --- | --- |
+| `SentryConnection` | `serverVersion`, `organization`, bounded `capabilities`, `region`, `effectiveRole`, and `observedRevision`. |
+| `SentryAlertPolicy` | `rollout.desiredProjects`, `readyProjects`, `failedProjects`, and `pendingProjects`; no consumer names or protected identities. |
+| `SentryProject` | `origin`, `accessMode`, `requestedRole`, `effectiveRole`, safe `projectURL`, `dsnSecret`, readable `dsnClientKey`, and bounded `clientKeys`, `symbolSources`, `codeMappings`, `notificationTargets`, and `alerts` maps. |
+| `SentryCronMonitor` | Safe `externalURL` after verified remote read-back. |
+| `SentryUptimeMonitor` | Safe `externalURL` after verified remote read-back. |
+
+The project child maps expose local keys plus bounded `state`, `reason`, and safe desired revision
+metadata where applicable. They never expose numeric Sentry identities, private or public DSNs,
+Secret values, repository identities, or adapter payloads.
 
 Every terminal spec, credential, permission, compatibility, or missing-reference failure sets
 `Ready=False` with a stable reason and an actionable message containing the concrete field or

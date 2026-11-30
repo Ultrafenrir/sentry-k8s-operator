@@ -4,6 +4,18 @@ These examples cover all five public CRDs without placing credentials or protect
 Choose one Sentry profile; do not combine fields from both profiles unless the
 [capability catalog](../capabilities.md) marks them as common.
 
+## Choose a Sentry profile
+
+Use the exact value accepted by the CRD:
+
+| Profile | Use it for | Do not expect |
+| --- | --- | --- |
+| `24.7.1` | Common project settings and children, legacy issue and metric alerts, Client Keys/DSN, Cron Monitors, adoption, Retain, and deletion. | Modern issue workflow features, logs, Application Metrics, dynamic detection, modern-only project settings, or Uptime. |
+| `26.10.1` | The common surface plus modern issue workflows, logs, Application Metrics, dynamic detection when Seer is available, modern project settings, and Uptime. | Automatic installation of Seer or third-party notification/source-code integrations. |
+
+These are pinned compatibility profiles. The current API accepts only the version values shown in
+the table. Do not infer support for an untested release between the two profiles.
+
 ## Coverage index
 
 | Public kind | 24.7.1 | 26.10.1 | Configuration reference |
@@ -14,16 +26,68 @@ Choose one Sentry profile; do not combine fields from both profiles unless the
 | `SentryCronMonitor` | [Interval schedule](sentry-24.7.1/cron-monitor.yaml) | [Crontab schedule](sentry-26.10.1/cron-monitor.yaml) | [Cron Monitor](../configuration.md#sentrycronmonitor) |
 | `SentryUptimeMonitor` | Not supported; `SpecIncompatible` before mutation | [Request, Secret inputs, and every assertion type](sentry-26.10.1/uptime-monitor.yaml) | [Uptime Monitor](../configuration.md#sentryuptimemonitor) |
 
-Each object link is independently copyable. The combined manifests remain available for applying a
-complete set in one command:
+Each object link is independently copyable. The combined manifests are application resource
+bundles for use after Helm has created the matching connection:
 
-- [complete 24.7.1 resource set](manifests/sentry-24.7.1.yaml);
-- [complete 26.10.1 resource set](manifests/sentry-26.10.1.yaml).
+- [24.7.1 application bundle](manifests/sentry-24.7.1.yaml);
+- [26.10.1 application bundle](manifests/sentry-26.10.1.yaml).
 
-Together the examples show every public kind and every major configuration block, with
+The bundles intentionally do not contain `SentryConnection`: the matching Helm values create it.
+The standalone connection files demonstrate the CR when a platform team manages it independently.
+Together the standalone files show every public kind and every major configuration block, with
 representative values for bounded enums. Repository tests decode every standalone and combined
 manifest into the public types and run controller cross-field and profile compatibility
 validation. The [complete reference](../configuration.md) lists every field and accepted enum.
+
+## What each example covers
+
+### `SentryConnection`
+
+The [24.7.1 connection](sentry-24.7.1/connection.yaml) and
+[26.10.1 connection](sentry-26.10.1/connection.yaml) show Secret-backed credentials, the exact
+organization and compatibility profile, unmanaged-project behavior, and readable Slack,
+PagerDuty, and source-code catalogs. The matching
+[24.7.1 Helm values](values-24.7.1.yaml) and [26.10.1 Helm values](values-26.10.1.yaml) show the
+normal chart-managed path. Private CA, development HTTP, TLS verification exceptions, and regional
+Active/Standby fencing are documented in the
+[connection field reference](../configuration.md#connection-fields) because they are
+environment-specific alternatives, not defaults to copy blindly.
+
+### Alert resources
+
+The [24.7.1 policy](sentry-24.7.1/alert-policy.yaml) demonstrates issue triggers and filters,
+static metric detection, owner teams, throttling, email, Slack, and PagerDuty. The
+[26.10.1 policy](sentry-26.10.1/alert-policy.yaml) adds resolved workflow actions, modern issue
+filters, GitHub issue creation, and a bounded Application Metrics rule. Project-local alerts use
+the same schema; the [26.10.1 project](sentry-26.10.1/project.yaml) includes one to demonstrate
+policy and local composition.
+
+The examples use representative rules rather than every allowed trigger, filter, dataset,
+aggregation, and detection combination. The [alert capability tables](../capabilities.md#alert-capabilities)
+and [field reference](../configuration.md#sentryalertpolicy) enumerate the complete supported
+surface and version restrictions.
+
+### `SentryProject`
+
+Both project files cover identity, `Retain`, additional team access, behavior, inbound filters,
+PII, grouping, built-in and custom symbol sources, Client Keys, public DSN output, issue ownership,
+and code mappings. The [26.10.1 project](sentry-26.10.1/project.yaml) additionally shows release
+auto-creation, log and Application Metrics filters, modern loader options, email subject prefix and
+template, digest bounds, a Secret-backed security token, token header, webhook TLS/SSL
+verification, and a project-local alert.
+
+The examples intentionally use `Retain`. Adoption, Standby, `DeleteProject`, same-resource reclaim,
+invalid updates, missing references, and explicit owned-child deletion are separate operational
+recipes in [lifecycle and failure scenarios](scenarios.md).
+
+### Monitor resources
+
+The [24.7.1 Cron example](sentry-24.7.1/cron-monitor.yaml) uses an interval; the
+[26.10.1 Cron example](sentry-26.10.1/cron-monitor.yaml) uses a five-field crontab with timezone.
+Both demonstrate owner team, thresholds, enablement, and lifecycle. The
+[26.10.1 Uptime example](sentry-26.10.1/uptime-monitor.yaml) demonstrates a non-GET request,
+Secret-backed headers and body, trace sampling, response capture, environment, thresholds, owner
+team, and every assertion family. Uptime is rejected as `SpecIncompatible` on `24.7.1`.
 
 ## Install the connection
 
@@ -52,7 +116,7 @@ system. The example manifests intentionally contain only Secret names and keys:
 - `sentry-project-inputs`: `security-token` and `symbols-password` where referenced;
 - `sentry-uptime-inputs`: `probe-header` and `request-body` for the 26.10.1 Uptime example.
 
-Then either apply the complete resource set:
+Then either apply the application resource bundle:
 
 ```sh
 kubectl apply -f docs/examples/manifests/sentry-26.10.1.yaml
@@ -72,7 +136,7 @@ Do not apply both the standalone files and the combined manifest: they declare t
 objects. A connection rendered by Helm also has the same purpose as the standalone connection CR;
 choose one installation path.
 
-The 24.7.1 manifest contains `SentryAlertPolicy`, `SentryProject`, and `SentryCronMonitor`. The
+The 24.7.1 bundle contains `SentryAlertPolicy`, `SentryProject`, and `SentryCronMonitor`. The
 26.10.1 manifest adds modern alert types and `SentryUptimeMonitor`. Every project uses `Retain` so
 deleting an example CR cannot delete the Sentry project; remove remote examples according to the
 organization's normal cleanup process.

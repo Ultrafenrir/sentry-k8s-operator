@@ -56,12 +56,13 @@ Sentry's automatically created Error Monitor is outside operator ownership. It i
 physical acceptance but is not disabled, modified, or deleted by `SentryProject` or
 `SentryAlertPolicy`.
 
-The complete feature inventory is `docs/capabilities.md`, and the field guide is
-`docs/configuration.md`. Together they document every public block of all five CRDs, typed alert and
-monitor examples, omitted-versus-empty ownership semantics, version compatibility, and status
-troubleshooting. `docs/quickstart.md` uses the same typed alert API. Deployable examples for both
+The task-oriented documentation entry point is `docs/README.md`. The complete feature inventory is
+`docs/capabilities.md`, and the field guide is `docs/configuration.md`. Together they document
+every public block of all five CRDs, typed alert and monitor examples, omitted-versus-empty
+ownership semantics, version compatibility, and status troubleshooting. `docs/quickstart.md` uses
+the same typed alert API. Deployable examples for both
 pinned Sentry profiles live under `docs/examples` as independently copyable per-kind files and
-complete resource sets; tests validate every manifest's schema, cross-field rules, and
+application resource bundles; tests validate every manifest's schema, cross-field rules, and
 profile-specific fields so documentation cannot silently drift from the generated CRDs.
 
 CI runs `make lint` and the complete `make test` suite. The test target includes unit tests for

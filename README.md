@@ -16,11 +16,13 @@ tests against the named Sentry and Kubernetes versions.
 
 | Goal | Document |
 | --- | --- |
+| Find the right guide for an object or task | [Documentation map](docs/README.md) |
 | Install the chart and create the first project | [Quickstart](docs/quickstart.md) |
 | Choose the correct Sentry version profile | [Compatibility matrix](docs/configuration.md#compatibility-summary) |
-| Copy a complete versioned manifest | [Examples for Sentry 24.7.1 and 26.10.1](docs/examples/README.md) |
+| Copy a versioned application bundle or one object | [Examples for Sentry 24.7.1 and 26.10.1](docs/examples/README.md) |
 | See the complete supported feature inventory | [Capability catalog](docs/capabilities.md) |
 | Look up every supported field | [Complete CRD configuration reference](docs/configuration.md) |
+| Test Retain, adoption, bad references, and recovery | [Lifecycle and failure scenarios](docs/examples/scenarios.md) |
 | Understand status, reasons, finalizers, and protected state | [Status and troubleshooting](docs/configuration.md#status-and-troubleshooting) |
 | Upgrade from an earlier alpha chart | [Upgrade and rollback policy](docs/upgrades.md) |
 | Reproduce the acceptance evidence | [Physical acceptance runbook](docs/acceptance-runbook.md) |
@@ -140,9 +142,10 @@ rotation, rate limits, or loader settings and mark exactly one with `publishDSN:
 
 ## Examples for every CRD
 
-The versioned examples are deployable together after replacing the Sentry URL, organization, team,
-and optional integration catalog names. Use this index to find the resource without searching one
-large manifest:
+The versioned examples are deployable after replacing the Sentry URL, organization, team, and
+optional integration catalog names. The chart values create the connection; the application
+bundle creates the policy, project, and supported monitors. Standalone files are available when an
+object is managed separately. Use this index instead of searching one large manifest:
 
 | Public kind | Sentry 24.7.1 example | Sentry 26.10.1 example | Full reference |
 | --- | --- | --- | --- |
@@ -156,6 +159,22 @@ The examples deliberately use every public kind. The 24.7.1 set avoids modern-on
 26.10.1 set demonstrates modern issue/metric alerts, all monitor assertion types, Secret-backed
 inputs, project security settings, Client Key/DSN management, ownership rules, symbol sources, and
 code mappings. See the complete reference before enabling destructive `DeleteProject` behavior.
+
+### Common workflows and failure examples
+
+| Task | Copyable recipe | Expected Kubernetes-visible result |
+| --- | --- | --- |
+| Keep a remote project, delete its CR, and reclaim it | [Retain and recreate](docs/examples/scenarios.md#retain-and-recreate-the-same-project) | The same resource resumes management of the retained project. |
+| Bind an existing project intentionally | [Adopt an existing project](docs/examples/scenarios.md#adopt-an-existing-project-and-apply-alerts) | `origin: External`, `accessMode: Manage`, then normal child reconciliation. |
+| Diagnose a bad token, organization, URL, or TLS setup | [Connection failures](docs/examples/scenarios.md#connection-failures-and-recovery) | `Ready=False` names the credential, organization, network, or TLS cause. |
+| Diagnose a missing team, policy, destination, or repository | [Project and policy failures](docs/examples/scenarios.md#project-lifecycle-and-input-failures) | The exact readable reference and field are present in status and Events. |
+| Recover after an invalid edit | [Invalid update and recovery](docs/examples/scenarios.md#invalid-update-and-recovery) | Correcting the same CR resumes reconciliation; recreation is unnecessary. |
+| Test missing projects, owner teams, and profile mismatches for monitors | [Monitor failures](docs/examples/scenarios.md#monitor-failures-and-recovery) | The monitor remains deletable and reports an actionable reason. |
+| Remove only operator-owned child objects | [Explicit child removal](docs/examples/scenarios.md#explicitly-remove-owned-children) | An explicit empty map deletes protected owned children; omission leaves them unmanaged. |
+
+The [example coverage guide](docs/examples/README.md#what-each-example-covers) lists every major
+block demonstrated by each file and its dependencies. The [documentation map](docs/README.md)
+connects each feature family to its example, reference, status contract, and operational recipe.
 
 ## Install with Helm
 
@@ -316,6 +335,7 @@ active installation does when the requested slug already exists without recogniz
 
 ## Documentation
 
+- [Documentation map by task, object, and feature](docs/README.md)
 - [Quickstart](docs/quickstart.md)
 - [Complete CRD configuration reference](docs/configuration.md)
 - [Complete capability and compatibility catalog](docs/capabilities.md)

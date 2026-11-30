@@ -4,6 +4,40 @@ These focused recipes show the expected Kubernetes-visible result for common lif
 failures. They are intentionally patches or diagnostic commands rather than another set of
 long-lived example objects.
 
+| Resource | Valid example | Failure and recovery coverage |
+| --- | --- | --- |
+| `SentryConnection` | [24.7.1](sentry-24.7.1/connection.yaml) / [26.10.1](sentry-26.10.1/connection.yaml) | Missing Secret/key, rejected token, wrong organization, network, CA, and TLS failures. |
+| `SentryAlertPolicy` | [24.7.1](sentry-24.7.1/alert-policy.yaml) / [26.10.1](sentry-26.10.1/alert-policy.yaml) | Missing connection, invalid alert, missing destination, conflict, and recovery. |
+| `SentryProject` | [24.7.1](sentry-24.7.1/project.yaml) / [26.10.1](sentry-26.10.1/project.yaml) | Retain/recreate, Adopt, missing connection/team/policy/destination, invalid update, and child removal. |
+| `SentryCronMonitor` | [24.7.1](sentry-24.7.1/cron-monitor.yaml) / [26.10.1](sentry-26.10.1/cron-monitor.yaml) | Missing/not-ready project, missing owner team, invalid schedule, Retain, and Delete. |
+| `SentryUptimeMonitor` | [26.10.1](sentry-26.10.1/uptime-monitor.yaml) | Profile mismatch, missing Secret input, unsafe URL, missing owner team, Retain, and Delete. |
+
+## Connection failures and recovery
+
+`SentryConnection` probes the configured organization before any dependent resource may mutate
+Sentry. Inspect both `CredentialsReady` and `Ready`:
+
+```sh
+kubectl get sentryconnection company-sentry-26 \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"="}{.status}{"/"}{.reason}{": "}{.message}{"\n"}{end}'
+```
+
+The actionable reasons distinguish the common cases:
+
+| Failure | Expected reason | Corrective action |
+| --- | --- | --- |
+| Secret or key does not exist | `SecretInputInvalid` | Create the named key in the operator namespace or correct the reference; the message names both. |
+| Sentry rejects the token with HTTP 401 | `CredentialsRejected` | Rotate the Internal Integration token and update the same Secret key. |
+| Token cannot access the organization | `OrganizationAccessDenied` | Grant the documented organization scope or correct `spec.organization`. |
+| Organization is wrong or hidden | `OrganizationNotFoundOrInaccessible` | Correct the exact organization slug or token access. |
+| DNS, timeout, or transport failure | `SentryDNSFailure`, `SentryTimeout`, or `SentryUnreachable` | Correct DNS, routing, proxy, or `spec.url`; status includes the failing class. |
+| Certificate or TLS handshake failure | `TLSCertificateRejected` or `TLSHandshakeFailed` | Supply the private CA, correct hostname/scheme/port, or fix the server certificate. |
+
+Repair the existing Connection; dependent resources retry without being recreated. A successful
+probe reports `CredentialsReady=True/CredentialsAccepted` and `Ready=True/ConnectionVerified`.
+
+## Project lifecycle and input failures
+
 ## Retain and recreate the same project
 
 Start with `spec.lifecycle.onDelete: Retain`, record the safe project URL, and delete the CR:
@@ -70,6 +104,11 @@ connection reports `AlertPolicySentryMismatch`. If two policies or a policy and 
 define the same destination or alert key, the project reports `PolicyLocalConflict` and does not
 perform an unverified mutation. Remove or rename the conflicting key to recover.
 
+For a policy itself, a missing `spec.sentry` reports `SentryConnectionNotFound`. A schema-valid
+but cross-field-invalid alert reports `Ready=False/SpecInvalid` and
+`RolloutComplete=False/RolloutBlocked`. Fixing that same policy generation causes its consuming
+projects to reconcile the corrected revision.
+
 ## Missing or changed destination
 
 If an alert references `pagerDuty/missing-service` or `slack/missing-channel`, the target reports
@@ -83,6 +122,25 @@ Apply a schema-valid but cross-field-invalid update, for example setting both `i
 on one alert. The resource reports `Ready=False/SpecInvalid`; a policy additionally reports
 `RolloutComplete=False/RolloutBlocked`. Correcting the same object resumes reconciliation. The
 operator does not require deleting and recreating the CR.
+
+## Monitor failures and recovery
+
+Start from the versioned Cron or Uptime file and change one input at a time:
+
+| Change | Expected reason | Recovery |
+| --- | --- | --- |
+| Set `projectRef` to a missing project | `ProjectNotFound` | Restore the referenced project or correct the name. |
+| Reference a project that is not ready or is deleting | `ProjectNotReady` or `ProjectDeleting` | Correct the project failure or wait for its lifecycle operation. |
+| Set `ownerTeam` to an unreadable slug | `OwnerTeamNotFound` | Use a readable team slug. |
+| Use Uptime with a `24.7.1` connection | `SpecIncompatible` | Remove the Uptime CR or move it to a project on a `26.10.1` connection. |
+| Reference a missing Uptime header/body Secret key | `InputUnavailable` | Create the exact key in `sentry-uptime-inputs` or correct the reference. |
+| Use both Cron schedule forms, neither form, or an unsafe Uptime URL | `SpecInvalid` | Correct the field named in the condition message. |
+
+Invalid and unresolved monitors remain ordinary deletable Kubernetes resources. `onDelete: Retain`
+removes the finalizer after releasing protected ownership while keeping a verified remote monitor;
+`onDelete: Delete` removes only the exact ownership-verified remote monitor. Deleting a monitor
+that never reached a verified remote mutation does not wait for an unrelated project or team input
+to become valid.
 
 ## Explicitly remove owned children
 
