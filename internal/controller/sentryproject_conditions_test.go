@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -33,6 +34,7 @@ import (
 	codemappingruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/codemapping"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/destination"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/dsn"
+	projectruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/project"
 	projectaccessruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/projectaccess"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 	settingsruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/settings"
@@ -73,6 +75,56 @@ func TestModernCapabilitiesIncludeSessionPercentageIssueTrigger(t *testing.T) {
 	capabilities := alertCapabilities(spec)
 	if len(capabilities) != 1 || !capabilities[0].Triggers[alertsruntime.TriggerSessions] {
 		t.Fatalf("modern capabilities = %#v, session-percentage trigger is missing", capabilities)
+	}
+}
+
+func TestReadOnlyProjectStatusDefersComponentsWithoutFalseInvalidReasons(t *testing.T) {
+	project := &sentryconfigurationv1alpha1.SentryProject{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "payments", Generation: 7},
+		Spec: sentryconfigurationv1alpha1.SentryProjectSpec{
+			Sentry: "company", Team: "payments",
+			Settings:       &sentryconfigurationv1alpha1.ProjectSettings{Behavior: &sentryconfigurationv1alpha1.BehaviorSettings{}},
+			GrantAccess:    &sentryconfigurationv1alpha1.ProjectGrantAccess{Teams: []string{"backend"}},
+			IssueOwnership: &sentryconfigurationv1alpha1.IssueOwnershipSpec{},
+		},
+		Status: sentryconfigurationv1alpha1.SentryProjectStatus{
+			DSNSecret: "sentry-dsn", DSNClientKey: "Default",
+			ClientKeys: map[string]sentryconfigurationv1alpha1.ClientKeyStatus{"browser": {State: "Ready", Reason: "ClientKeyReady"}},
+		},
+	}
+	effective := project.DeepCopy()
+	effective.Spec.AlertPolicies = []string{"backend-alerts"}
+	effective.Spec.Alerts = &map[string]sentryconfigurationv1alpha1.AlertSpec{"new-errors": {}}
+	connection := &sentryconfigurationv1alpha1.SentryConnection{Spec: sentryconfigurationv1alpha1.SentryConnectionSpec{
+		Ownership: &sentryconfigurationv1alpha1.ConnectionOwnership{Role: sentryconfigurationv1alpha1.ConnectionRoleStandby},
+	}}
+
+	setReadOnlyProjectStatus(project, effective, connection, projectruntime.Result{
+		Origin: binding.OriginManaged, AccessMode: binding.AccessReadOnly, ProjectURL: "https://sentry.example/projects/checkout",
+	})
+
+	for _, conditionType := range []string{"AlertPolicyReady", "DSNReady", "SettingsReady", "IssueOwnershipReady", "GrantAccessReady", "AlertsReady"} {
+		condition := meta.FindStatusCondition(project.Status.Conditions, conditionType)
+		if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != "ReadOnly" {
+			t.Fatalf("%s condition = %#v, want Unknown/ReadOnly", conditionType, condition)
+		}
+	}
+	for _, conditionType := range []string{"ClientKeysReady", "SymbolSourcesReady", "CodeMappingsReady", "NotificationTargetsReady"} {
+		condition := meta.FindStatusCondition(project.Status.Conditions, conditionType)
+		if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != "NotApplicable" {
+			t.Fatalf("%s condition = %#v, want Unknown/NotApplicable", conditionType, condition)
+		}
+	}
+	projectReady := meta.FindStatusCondition(project.Status.Conditions, "ProjectReady")
+	ready := meta.FindStatusCondition(project.Status.Conditions, "Ready")
+	if projectReady == nil || projectReady.Status != metav1.ConditionTrue || projectReady.Reason != "ProjectReadOnly" {
+		t.Fatalf("ProjectReady = %#v", projectReady)
+	}
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "ConnectionStandby" {
+		t.Fatalf("Ready = %#v", ready)
+	}
+	if project.Status.DSNSecret != "sentry-dsn" || project.Status.DSNClientKey != "Default" || project.Status.ClientKeys["browser"].State != "Ready" {
+		t.Fatalf("safe previously observed status was cleared: %#v", project.Status)
 	}
 }
 

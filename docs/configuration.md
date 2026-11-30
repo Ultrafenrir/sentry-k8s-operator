@@ -401,6 +401,16 @@ mutate. `projectManagement.unmanagedProjects` determines whether an unmarked exi
 rejected, observed in standby, or explicitly adopted. These platform controls are not duplicated
 on each project.
 
+When a verified managed project moves from `Active` to `Standby`, the controller continues to
+verify its remote identity and ownership evidence but performs no project or child mutation.
+`status.accessMode` becomes `ReadOnly`, `ProjectReady=True/ProjectReadOnly`, and the top-level
+condition becomes `Ready=False/ConnectionStandby`. Applicable component conditions become
+`Unknown/ReadOnly` rather than reporting false validation failures. Desired edits made during
+Standby remain in the CR and are applied to the same protected project after the connection returns
+to a valid `Active` configuration. A Standby ownership role must use
+`projectManagement.unmanagedProjects: Standby`; pairing Standby with `Adopt` is rejected as
+`SpecInvalid` because a standby installation cannot claim an external project.
+
 `grantAccess.teams` belongs on each project, not on the connection. It grants additional teams
 access to this project. User membership and team creation remain outside the operator.
 
@@ -797,7 +807,7 @@ status contain bounded state and reason values but never external IDs or credent
 | --- | --- | --- |
 | `SentryConnection` | `Ready=True`, reason `ConnectionVerified` | Observed organization, effective regional role, and observed fencing revision. |
 | `SentryAlertPolicy` | `Ready=True`, reason `PolicyValid`; separate `RolloutComplete=True` | `status.rollout` counts desired, ready, failed, and pending consuming projects. |
-| `SentryProject` | `Ready=True`, reason `ProjectVerified`; separate `ProjectReady=True` | Component conditions and bounded child maps identify the exact failing setting, target, rule, key, source, or mapping. |
+| `SentryProject` | `Ready=True`, reason `ProjectVerified`; separate `ProjectReady=True` | Component conditions and bounded child maps identify the exact failing setting, target, rule, key, source, or mapping. Intentional read-only operation reports `ProjectReady=True/ProjectReadOnly` plus top-level `Ready=False/ConnectionStandby` or `ProjectStandby`. |
 | `SentryCronMonitor` | `Ready=True`, reason `MonitorReady` | `status.externalURL` is set only after verified remote read-back. |
 | `SentryUptimeMonitor` | `Ready=True`, reason `MonitorReady` | The same verified read-back contract as Cron; legacy profiles return `SpecIncompatible` before mutation. |
 

@@ -333,6 +333,11 @@ fences stale writers. `spec.projectManagement.unmanagedProjects` independently c
 active installation does when the requested slug already exists without recognized ownership:
 `Reject`, `Standby`, or guarded `Adopt`.
 
+A managed project on a Standby connection reports `accessMode: ReadOnly` and
+`Ready=False/ConnectionStandby`; applicable component conditions report `Unknown/ReadOnly` instead
+of false validation errors. The operator verifies identity but defers all desired mutations until
+the connection returns to Active. See the [Active/Standby recipe](docs/examples/scenarios.md#active-to-standby-and-back).
+
 ## Documentation
 
 - [Documentation map by task, object, and feature](docs/README.md)

@@ -47,6 +47,7 @@ version-specific API. See the [standalone 24.7.1](examples/sentry-24.7.1/connect
 | Creation inputs | Primary team is required; SDK platform is an optional create-time hint. |
 | Pause | `paused: true` stops remote reconciliation and reports `Ready=False/Paused`. |
 | Existing project | Connection policy chooses Reject, Standby, or guarded Adopt. |
+| Active/Standby transition | A verified project becomes `ReadOnly` without child mutation; desired edits are deferred with explicit `Unknown/ReadOnly` component conditions and applied after a valid return to Active. |
 | Retain | Deleting the CR keeps the project and a minimal reclaim reservation; recreating the same namespace/name resumes management. |
 | DeleteProject | Deletes only after protected ownership is verified; an invalid, never-created CR remains deletable. |
 | Drift and disappearance | Supported drift is repaired; a missing owned remote object is recreated only when protected evidence makes that safe. |

@@ -215,6 +215,14 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return r.reportFailure(ctx, resource, failure.reason, failure.message)
 	}
+	if result.AccessMode == binding.AccessReadOnly {
+		setReadOnlyProjectStatus(resource, effectiveResource, connection, result)
+		if err := r.Status().Patch(ctx, resource, client.MergeFrom(statusBase)); err != nil {
+			return ctrl.Result{}, err
+		}
+		emitConditionChangesObserved(r.Recorder, r.Metrics, controllerProject, resource, statusBase.Status.Conditions, resource.Status.Conditions)
+		return ctrl.Result{RequeueAfter: jitterDuration(projectDriftReconcileInterval)}, nil
+	}
 	if result.AccessMode == binding.AccessManage && (connection.Spec.Ownership == nil || connection.Spec.Ownership.Role == sentryconfigurationv1alpha1.ConnectionRoleActive) {
 		resource.Status.EffectiveRole = string(sentryconfigurationv1alpha1.ProjectRoleActive)
 	}
@@ -375,6 +383,59 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: jitterDuration(30 * time.Second)}, nil
 	}
 	return ctrl.Result{RequeueAfter: jitterDuration(projectDriftReconcileInterval)}, nil
+}
+
+func setReadOnlyProjectStatus(resource, effectiveResource *sentryconfigurationv1alpha1.SentryProject, connection *sentryconfigurationv1alpha1.SentryConnection, result projectruntime.Result) {
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.Origin = string(result.Origin)
+	resource.Status.AccessMode = result.AccessMode
+	resource.Status.ProjectURL = result.ProjectURL
+
+	setDeferred := func(conditionType string, applicable bool, notApplicableMessage string) {
+		status := metav1.ConditionUnknown
+		reason := "ReadOnly"
+		message := "This component is not reconciled while the project is read-only; an Active owner is required before desired changes can be applied."
+		if !applicable {
+			reason = "NotApplicable"
+			message = notApplicableMessage
+		}
+		meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+			Type: conditionType, Status: status, ObservedGeneration: resource.Generation, Reason: reason, Message: message,
+		})
+	}
+
+	policyConfigured := effectiveResource.Spec.AlertPolicy != "" || len(effectiveResource.Spec.AlertPolicies) > 0
+	if policyConfigured {
+		setDeferred("AlertPolicyReady", true, "")
+	} else {
+		meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+			Type: "AlertPolicyReady", Status: metav1.ConditionTrue, ObservedGeneration: resource.Generation,
+			Reason: "NotConfigured", Message: "No reusable alert policy is configured.",
+		})
+	}
+	setDeferred("DSNReady", true, "")
+	setDeferred("ClientKeysReady", resource.Spec.ClientKeys != nil, "No managed client keys are configured.")
+	setDeferred("SymbolSourcesReady", resource.Spec.SymbolSources != nil, "No custom symbol sources are configured.")
+	setDeferred("CodeMappingsReady", resource.Spec.CodeMappings != nil, "No repository code mappings are configured.")
+	setDeferred("SettingsReady", resource.Spec.Settings != nil, "No typed project settings are managed.")
+	setDeferred("IssueOwnershipReady", resource.Spec.IssueOwnership != nil, "No issue ownership configuration is managed.")
+	setDeferred("GrantAccessReady", resource.Spec.GrantAccess != nil, "No additional project team access is managed.")
+	setDeferred("NotificationTargetsReady", effectiveResource.Spec.NotificationTargets != nil, "No notification destinations are configured.")
+	setDeferred("AlertsReady", effectiveResource.Spec.Alerts != nil, "Alert management was not requested.")
+
+	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+		Type: "ProjectReady", Status: metav1.ConditionTrue, ObservedGeneration: resource.Generation,
+		Reason: "ProjectReadOnly", Message: "Project identity, read-only access mode and ownership evidence are verified; no external mutation was attempted.",
+	})
+	reason := "ProjectStandby"
+	message := "The project is intentionally read-only under the selected connection policy; desired component changes are deferred until an Active owner is configured."
+	if connection.Spec.Ownership != nil && connection.Spec.Ownership.Role == sentryconfigurationv1alpha1.ConnectionRoleStandby {
+		reason = "ConnectionStandby"
+		message = "SentryConnection is Standby; the project was verified read-only and desired component changes are deferred until the connection becomes Active."
+	}
+	meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: resource.Generation, Reason: reason, Message: message,
+	})
 }
 
 func firstProjectComponentBlocker(conditions []metav1.Condition) *metav1.Condition {

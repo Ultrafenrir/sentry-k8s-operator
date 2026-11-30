@@ -38,6 +38,27 @@ probe reports `CredentialsReady=True/CredentialsAccepted` and `Ready=True/Connec
 
 ## Project lifecycle and input failures
 
+### Active to Standby and back
+
+For regional fencing, change the connection to a valid Standby pair:
+
+```yaml
+spec:
+  ownership:
+    region: primary
+    role: Standby
+    revision: 1
+  projectManagement:
+    unmanagedProjects: Standby
+```
+
+Already protected projects remain observable with `status.accessMode: ReadOnly`,
+`ProjectReady=True/ProjectReadOnly`, and `Ready=False/ConnectionStandby`. Managed component
+conditions are `Unknown/ReadOnly`; they are not `Invalid`, because no child mutation is attempted.
+Edits made to the project CR during this state are deferred. Restore `role: Active` and the
+appropriate `Reject` or `Adopt` policy to apply them to the same protected project. Increasing a
+regional fencing revision is a separate takeover operation; never decrease a revision.
+
 ## Retain and recreate the same project
 
 Start with `spec.lifecycle.onDelete: Retain`, record the safe project URL, and delete the CR:
