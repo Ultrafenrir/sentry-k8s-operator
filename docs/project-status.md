@@ -59,6 +59,9 @@ physical acceptance but is not disabled, modified, or deleted by `SentryProject`
 The complete human-readable field guide is `docs/configuration.md`. It documents every public block
 of all five CRDs, typed alert and monitor examples, omitted-versus-empty ownership semantics, version
 compatibility, and status troubleshooting. `docs/quickstart.md` uses the same typed alert API.
+Deployable examples for both pinned Sentry profiles live under `docs/examples`; tests validate their
+schema, cross-field rules, and profile-specific fields so documentation cannot silently drift from
+the generated CRDs.
 
 CI runs `make lint` and the complete `make test` suite. The test target includes unit tests for
 project validation, protected state, destination resolution, alert adapters, and audit state,

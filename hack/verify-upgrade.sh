@@ -11,6 +11,8 @@ SENTRY_ORGANIZATION=${SENTRY_ORGANIZATION:-sko-live-26-10-1}
 SENTRY_TEAM=${SENTRY_TEAM:-sko-live}
 TOKEN_FILE=${TOKEN_FILE:-.cache/sentry-self-hosted/tokens/26.10.1.token}
 KEEP_UPGRADE_CLUSTER=${KEEP_UPGRADE_CLUSTER:-false}
+PREVIOUS_ALERT_COMPATIBILITY=${PREVIOUS_ALERT_COMPATIBILITY:-modern-26.10.1}
+CURRENT_ALERT_COMPATIBILITY=${CURRENT_ALERT_COMPATIBILITY:-26.10.1}
 
 RELEASE=sko-upgrade
 OPERATOR_NAMESPACE=sko-upgrade-system
@@ -30,6 +32,8 @@ cleanup() {
 	fi
 	if [ -n "${ORIGINAL_CONTEXT}" ]; then
 		kubectl config use-context "${ORIGINAL_CONTEXT}" >/dev/null 2>&1 || true
+	else
+		kubectl config unset current-context >/dev/null 2>&1 || true
 	fi
 }
 trap cleanup EXIT INT TERM
@@ -115,7 +119,7 @@ helm --kube-context "${CONTEXT}" install "${RELEASE}" \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.name=sentry-api-token \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.key=token \
 	--set-string sentryConnection.spec.projectManagement.unmanagedProjects=Reject \
-	--set-string sentryConnection.spec.compatibility.alerts=26.10.1 \
+	--set-string sentryConnection.spec.compatibility.alerts="${PREVIOUS_ALERT_COMPATIBILITY}" \
 	--set sentryConnection.spec.transport.allowInsecureHTTP=true \
 	--wait --timeout 5m
 
@@ -149,6 +153,8 @@ kubectl --context "${CONTEXT}" -n "${OPERATOR_NAMESPACE}" scale \
 kubectl --context "${CONTEXT}" -n "${OPERATOR_NAMESPACE}" rollout status \
 	"deployment/${RELEASE}-controller" --timeout=5m
 kubectl --context "${CONTEXT}" apply -f charts/sentry-kubernetes-operator/crds
+kubectl --context "${CONTEXT}" patch sentryconnection/sko-upgrade-sentry --type=merge \
+	-p="{\"spec\":{\"compatibility\":{\"alerts\":\"${CURRENT_ALERT_COMPATIBILITY}\"}}}"
 kubectl --context "${CONTEXT}" -n "${APP_NAMESPACE}" patch \
 	"sentryproject/${PROJECT_NAME}" --type=merge \
 	-p="{\"spec\":{\"team\":\"${SENTRY_TEAM}\",\"platform\":\"python\",\"displayName\":\"Upgrade Fixture\"}}"
@@ -164,7 +170,7 @@ helm --kube-context "${CONTEXT}" upgrade "${RELEASE}" \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.name=sentry-api-token \
 	--set-string sentryConnection.spec.credentials.tokenSecretRef.key=token \
 	--set-string sentryConnection.spec.projectManagement.unmanagedProjects=Reject \
-	--set-string sentryConnection.spec.compatibility.alerts=26.10.1 \
+	--set-string sentryConnection.spec.compatibility.alerts="${CURRENT_ALERT_COMPATIBILITY}" \
 	--set sentryConnection.spec.transport.allowInsecureHTTP=true \
 	--wait --timeout 5m
 assert_fixture upgraded

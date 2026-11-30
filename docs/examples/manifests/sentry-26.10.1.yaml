@@ -1,0 +1,291 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryAlertPolicy
+metadata:
+  name: backend-alerts-26
+spec:
+  sentry: company-sentry-26
+  notificationTargets:
+    slack:
+      company-slack:
+        - production-alerts
+    pagerDuty:
+      company-pagerduty:
+        - Payments On-call
+  alerts:
+    issue-workflow:
+      enabled: true
+      description: Modern regression and resolution workflow
+      ownerTeam: payments
+      throttleMinutes: 10
+      issue:
+        triggerMatch: any
+        triggers:
+          - type: regression
+          - type: resolved
+        filterMatch: all
+        filters:
+          - type: priority
+            operator: gte
+            value: medium
+      actions:
+        - status: triggered
+          email:
+            target: team
+            team: payments
+        - status: triggered
+          destination: slack/production-alerts
+        - status: triggered
+          githubIssue:
+            integration: company-github
+            repository: checkout
+            labels:
+              - sentry
+              - production
+            assignee: backend-oncall
+        - status: resolved
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: info
+    application-latency:
+      enabled: true
+      description: Application latency expression
+      ownerTeam: payments
+      throttleMinutes: 10
+      metric:
+        preset: application-metric
+        applicationMetric:
+          left:
+            name: company.checkout.latency
+            type: distribution
+            unit: millisecond
+            aggregation: p95
+        intervalMinutes: 5
+        detection:
+          static:
+            direction: above
+            high: 1000
+            resolve: 200
+      actions:
+        - status: high
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: critical
+---
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryProject
+metadata:
+  name: checkout-modern
+  namespace: payments-26
+spec:
+  sentry: company-sentry-26
+  alertPolicies:
+    - backend-alerts-26
+  team: payments
+  platform: python
+  displayName: Checkout modern
+  lifecycle:
+    onDelete: Retain
+  grantAccess:
+    teams:
+      - backend
+  settings:
+    behavior:
+      autoResolveHours: 24
+      defaultEnvironment: production
+      crashReportLimit: 5
+      scrapeJavaScript: true
+      allowedDomains:
+        - https://checkout.example.com
+      releaseAutoCreation: true
+    notifications:
+      subjectPrefix: "[Checkout modern]"
+      subjectTemplate: "$project: $title"
+      minimumDigestMinutes: 5
+      maximumDigestMinutes: 30
+    security:
+      tokenSecretRef:
+        name: sentry-project-inputs
+        key: security-token
+      tokenHeader: X-Sentry-Security
+      verifySSL: true
+    filters:
+      browserExtensions: true
+      localhost: false
+      webCrawlers: true
+      filteredTransactions: true
+      legacyBrowsers:
+        - safari
+      hydrationErrors: true
+      chunkLoadErrors: true
+      ipAddresses:
+        - 192.0.2.0/24
+      releases:
+        - legacy-*
+      errorMessages:
+        - "*ResizeObserver loop limit exceeded*"
+      logMessages:
+        - "*health-check-noise*"
+      applicationMetrics:
+        - internal.*
+    pii:
+      scrubData: true
+      scrubDefaults: true
+      scrubIPAddresses: true
+      sensitiveFields:
+        - customer_token
+      safeFields:
+        - request_id
+      advancedRules:
+        - dataset: logs
+          type: email
+          redaction: mask
+          applications:
+            - root: log-body
+        - dataset: application-metrics
+          type: anything
+          redaction: remove
+          applications:
+            - root: metric-attribute
+              path:
+                - customer_id
+    grouping:
+      enhancements:
+        - matcher: module
+          pattern: third_party.*
+          action: MarkOutOfApp
+      fingerprints:
+        - matcher: error.type
+          pattern: PaymentError
+          values:
+            - payment-error
+          includeDefault: true
+    symbolication:
+      builtinSources:
+        - microsoft
+        - mozilla
+  clientKeys:
+    browser:
+      active: true
+      rotationRevision: 1
+      publishDSN: true
+      rateLimit:
+        count: 100
+        windowSeconds: 60
+      loader:
+        tracing: true
+        replay: true
+        logsAndMetrics: true
+        userFeedback: true
+  symbolSources:
+    private-symbols:
+      layout:
+        type: native
+        casing: default
+      http:
+        url: https://symbols.example.com/
+        username: symbols-reader
+        passwordSecretRef:
+          name: sentry-project-inputs
+          key: symbols-password
+  issueOwnership:
+    fallthrough: AllMembers
+    autoAssignment: IssueOwner
+    codeownersAutoSync: false
+    rules:
+      - matcher:
+          type: path
+          pattern: src/checkout/*
+        teams:
+          - payments
+      - matcher:
+          type: tag
+          tagKey: component
+          pattern: checkout
+        teams:
+          - backend
+  codeMappings:
+    checkout-source:
+      integration: company-github
+      repository: checkout
+      stackRoot: /app
+      sourceRoot: src
+      defaultBranch: main
+      importCodeowners: false
+  alerts:
+    log-change:
+      enabled: true
+      description: Project-local log volume change
+      ownerTeam: payments
+      throttleMinutes: 5
+      metric:
+        preset: logs
+        intervalMinutes: 5
+        detection:
+          change:
+            direction: above
+            highPercent: 50
+            mediumPercent: 25
+            compareMinutes: 60
+            resolvePercent: 5
+      actions:
+        - status: high
+          email:
+            target: suggested-assignees
+---
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryCronMonitor
+metadata:
+  name: checkout-settlement-modern
+  namespace: payments-26
+spec:
+  projectRef: checkout-modern
+  displayName: Checkout settlement modern
+  crontab:
+    expression: "0 */2 * * *"
+    timezone: Europe/Nicosia
+  checkInMarginMinutes: 10
+  maxRuntimeMinutes: 30
+  failureThreshold: 2
+  recoveryThreshold: 1
+  ownerTeam: payments
+  enabled: true
+  onDelete: Retain
+---
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryUptimeMonitor
+metadata:
+  name: checkout-health-modern
+  namespace: payments-26
+spec:
+  projectRef: checkout-modern
+  displayName: Checkout health modern
+  url: https://checkout.example.com/health
+  method: POST
+  intervalSeconds: 300
+  timeoutMilliseconds: 5000
+  failureThreshold: 3
+  recoveryThreshold: 1
+  environment: production
+  ownerTeam: payments
+  traceSampling: true
+  responseCaptureEnabled: true
+  headers:
+    - name: X-Uptime-Probe
+      valueFrom:
+        name: sentry-uptime-inputs
+        key: probe-header
+  bodyFrom:
+    name: sentry-uptime-inputs
+    key: request-body
+  assertions:
+    - type: statusCode
+      comparison: equals
+      value: "200"
+    - type: responseHeader
+      key: Content-Type
+      comparison: notEquals
+      value: text/plain
+    - type: jsonPath
+      key: $.ready
+      comparison: equals
+      value: "true"
+  enabled: true
+  onDelete: Retain

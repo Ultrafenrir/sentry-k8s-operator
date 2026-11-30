@@ -1,0 +1,188 @@
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryAlertPolicy
+metadata:
+  name: backend-alerts-24
+spec:
+  sentry: company-sentry-24
+  notificationTargets:
+    slack:
+      company-slack:
+        - production-alerts
+    pagerDuty:
+      company-pagerduty:
+        - Payments On-call
+  alerts:
+    new-errors:
+      enabled: true
+      description: New production errors
+      ownerTeam: payments
+      throttleMinutes: 5
+      issue:
+        triggerMatch: any
+        triggers:
+          - type: first-seen
+          - type: regression
+        filterMatch: all
+        filters:
+          - type: level
+            operator: gte
+            value: error
+      actions:
+        - status: triggered
+          email:
+            target: team
+            team: payments
+        - status: triggered
+          destination: slack/production-alerts
+    error-volume:
+      enabled: true
+      description: Legacy-compatible error volume
+      ownerTeam: payments
+      throttleMinutes: 10
+      metric:
+        preset: error-count
+        intervalMinutes: 5
+        detection:
+          static:
+            direction: above
+            high: 100
+            medium: 50
+            resolve: 10
+      actions:
+        - status: high
+          destination: pagerDuty/Payments On-call
+          pagerDutySeverity: critical
+---
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryProject
+metadata:
+  name: checkout-legacy
+  namespace: payments-24
+spec:
+  sentry: company-sentry-24
+  alertPolicies:
+    - backend-alerts-24
+  team: payments
+  platform: python
+  displayName: Checkout legacy
+  lifecycle:
+    onDelete: Retain
+  grantAccess:
+    teams:
+      - backend
+  settings:
+    behavior:
+      autoResolveHours: 24
+      defaultEnvironment: production
+      crashReportLimit: 5
+      scrapeJavaScript: true
+      allowedDomains:
+        - https://checkout.example.com
+    filters:
+      browserExtensions: true
+      localhost: false
+      webCrawlers: true
+      legacyBrowsers:
+        - ie
+        - safari
+      ipAddresses:
+        - 192.0.2.0/24
+      errorMessages:
+        - "*ResizeObserver loop limit exceeded*"
+    pii:
+      scrubData: true
+      scrubDefaults: true
+      scrubIPAddresses: true
+      sensitiveFields:
+        - customer_token
+      safeFields:
+        - request_id
+      advancedRules:
+        - dataset: events
+          type: email
+          redaction: mask
+          applications:
+            - root: user
+              path:
+                - email
+    grouping:
+      enhancements:
+        - matcher: module
+          pattern: third_party.*
+          action: MarkOutOfApp
+      fingerprints:
+        - matcher: error.type
+          pattern: PaymentError
+          values:
+            - payment-error
+          includeDefault: true
+    symbolication:
+      builtinSources:
+        - microsoft
+        - mozilla
+    notifications:
+      subjectPrefix: "[Checkout legacy]"
+      subjectTemplate: "$project: $title"
+      minimumDigestMinutes: 5
+      maximumDigestMinutes: 30
+    security:
+      tokenSecretRef:
+        name: sentry-project-inputs
+        key: security-token
+      tokenHeader: X-Sentry-Security
+      verifySSL: true
+  clientKeys:
+    browser:
+      active: true
+      rotationRevision: 1
+      publishDSN: true
+      rateLimit:
+        count: 100
+        windowSeconds: 60
+      loader:
+        tracing: true
+        replay: true
+  symbolSources:
+    public-symbols:
+      layout:
+        type: native
+        casing: default
+      http:
+        url: https://symbols.example.com/
+  issueOwnership:
+    fallthrough: AllMembers
+    autoAssignment: IssueOwner
+    codeownersAutoSync: false
+    rules:
+      - matcher:
+          type: path
+          pattern: src/checkout/*
+        teams:
+          - payments
+  codeMappings:
+    checkout-source:
+      integration: company-github
+      repository: checkout
+      stackRoot: /app
+      sourceRoot: src
+      defaultBranch: main
+      importCodeowners: false
+---
+apiVersion: sentryconfiguration.io/v1alpha1
+kind: SentryCronMonitor
+metadata:
+  name: checkout-settlement-legacy
+  namespace: payments-24
+spec:
+  projectRef: checkout-legacy
+  displayName: Checkout settlement legacy
+  interval:
+    value: 15
+    unit: minute
+  checkInMarginMinutes: 5
+  maxRuntimeMinutes: 20
+  failureThreshold: 2
+  recoveryThreshold: 1
+  ownerTeam: payments
+  enabled: true
+  onDelete: Retain

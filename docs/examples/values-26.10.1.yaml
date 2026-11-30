@@ -1,0 +1,38 @@
+image:
+  repository: ultrafenrir/sentry-k8s-operator
+  tag: v0.1.0
+  pullPolicy: IfNotPresent
+
+sentryConnection:
+  name: company-sentry-26
+  spec:
+    url: https://sentry-26.example.com
+    organization: company
+    credentials:
+      tokenSecretRef:
+        name: sentry-api-token
+        key: token
+    compatibility:
+      alerts: 26.10.1
+    projectManagement:
+      unmanagedProjects: Reject
+    integrations:
+      slack:
+        workspaces:
+          - name: company-slack
+            sentryName: Company Slack
+      pagerDuty:
+        accounts:
+          - name: company-pagerduty
+            sentryName: Company PagerDuty
+      sourceCode:
+        installations:
+          - name: company-github
+            provider: github
+            sentryName: Company GitHub
+            repositories:
+              - name: checkout
+                sentryName: company/checkout
+
+controllerMonitoring:
+  enabled: false

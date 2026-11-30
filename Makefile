@@ -22,7 +22,7 @@ export GOTOOLCHAIN
 export GOCACHE
 export GOLANGCI_LINT_CACHE
 
-.PHONY: help generate manifests fmt vet lint lint-go test build docker-build docker-push helm-lint verify-english verify-upgrade sentry-metrics-fixture clean verify-sentry-compose sentry-up sentry-bootstrap sentry-smoke sentry-status sentry-logs sentry-down
+.PHONY: help generate manifests fmt vet lint lint-go test build docker-build docker-push helm-lint verify-english verify-upgrade verify-helm-lifecycle sentry-metrics-fixture clean verify-sentry-compose sentry-up sentry-bootstrap sentry-smoke sentry-status sentry-logs sentry-down
 
 help: ## Show the available targets.
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\n"} /^[a-zA-Z_0-9-]+:.*?##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -82,6 +82,9 @@ test: generate manifests fmt vet ## Run the complete Go test suite, including en
 verify-upgrade: ## Verify the documented alpha API migration, restart, and deletion against local Sentry 26.
 	sh hack/verify-upgrade.sh
 
+verify-helm-lifecycle: ## Verify fresh CRD install, connection, uninstall, and reinstall in an isolated cluster.
+	sh hack/verify-helm-lifecycle.sh
+
 sentry-metrics-fixture: ## Ingest and verify three deterministic Application Metrics in local Sentry 26.
 	sh hack/ingest-application-metrics.sh
 
@@ -97,6 +100,12 @@ docker-push: ## Push the operator image.
 helm-lint: ## Lint and render the Helm chart.
 	$(HELM) lint charts/sentry-kubernetes-operator
 	mkdir -p .cache/helm
+	@for version in 24.7.1 26.10.1; do \
+		$(HELM) lint charts/sentry-kubernetes-operator -f "docs/examples/values-$$version.yaml"; \
+		$(HELM) template "example-$$version" charts/sentry-kubernetes-operator \
+			--namespace example-operator -f "docs/examples/values-$$version.yaml" \
+			>".cache/helm/example-$$version.yaml"; \
+	done
 	$(HELM) template helm-contract charts/sentry-kubernetes-operator --namespace helm-contract-ns --include-crds \
 		--set sentryConnection.spec.credentials.tokenSecretRef.name=helm-contract-token \
 		--set sentryConnection.spec.credentials.tokenSecretRef.key=api-token >.cache/helm/rendered.yaml

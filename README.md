@@ -12,6 +12,18 @@ The project supports Sentry SaaS-compatible APIs and version-pinned self-hosted 
 It is currently alpha: the API may still change, and a compatibility claim requires repeatable
 tests against the named Sentry and Kubernetes versions.
 
+## Start here
+
+| Goal | Document |
+| --- | --- |
+| Install the chart and create the first project | [Quickstart](docs/quickstart.md) |
+| Choose the correct Sentry version profile | [Compatibility matrix](docs/configuration.md#compatibility-summary) |
+| Copy a complete versioned manifest | [Examples for Sentry 24.7.1 and 26.10.1](docs/examples/README.md) |
+| Look up every supported field | [Complete CRD configuration reference](docs/configuration.md) |
+| Understand status, reasons, finalizers, and protected state | [Status and troubleshooting](docs/configuration.md#status-and-troubleshooting) |
+| Upgrade from an earlier alpha chart | [Upgrade and rollback policy](docs/upgrades.md) |
+| Reproduce the acceptance evidence | [Physical acceptance runbook](docs/acceptance-runbook.md) |
+
 ## Acceptance-tested targets
 
 The supported product surface has been exercised through Sentry's browser UI and API, Kubernetes
@@ -25,17 +37,17 @@ retention and deletion, drift verification, and two-replica controller restarts.
 | Self-hosted 24.7.1 | Tested with the version-pinned legacy profile, including project configuration, legacy alerts, Client Keys/DSN, access, Cron, adoption, restart recovery, and lifecycle cleanup. Uptime is rejected before mutation because this profile does not support the modern Uptime API. |
 
 These are tested compatibility targets, not a claim that every Sentry release is supported. See
-the [acceptance report](REPORT), [current project status](docs/project-status.md), and
-[acceptance runbook](docs/acceptance-runbook.md) for evidence, known limitations, and the exact
-release checklist.
+the [current project status](docs/project-status.md) and
+[acceptance runbook](docs/acceptance-runbook.md) for known limitations and the exact release
+checklist.
 
 ## What it manages
 
 - `SentryConnection` selects one Sentry organization, credentials, compatibility profile,
   integration catalogs, adoption policy, and optional multi-operator fencing.
 - `SentryProject` ensures a project exists, then manages selected settings, team access, Client
-  Keys, public DSN publication, security token/header and TLS verification, ownership rules, code mappings, symbol sources, and project-local
-  alerts.
+  Keys, public DSN publication, security token/header and TLS verification, ownership rules, code
+  mappings, symbol sources, and project-local alerts.
 - `SentryAlertPolicy` defines reusable typed alerts that projects consume without exposing raw
   Sentry queries or provider payloads.
 - `SentryCronMonitor` manages Cron Monitor configuration while applications continue to emit
@@ -43,8 +55,36 @@ release checklist.
 - `SentryUptimeMonitor` manages bounded Sentry 26 Uptime Monitor configuration.
 
 The default Helm release installs the CRDs, one controller, HTTP metrics, protected controller
-state, RBAC, and one `SentryConnection`. Application teams create project, policy, and monitor
-resources in their own deployment repositories.
+state, RBAC, and one `SentryConnection`. Application teams create namespaced project and monitor
+resources in their deployment repositories; cluster-scoped policies can be platform-owned or
+delegated through Kubernetes RBAC.
+
+### Capability map
+
+| Resource or component | Managed surface |
+| --- | --- |
+| `SentryConnection` | API token and private CA inputs, TLS policy, organization probe, 24.7.1/26.10.1 compatibility selection, integration/repository catalogs, unmanaged-project policy, and optional Active/Standby regional fencing. |
+| Project lifecycle | Create or bind the stable project slug, guarded `Adopt`, `Standby`, pause, remote drift/disappearance recovery, `Retain` with same-resource reclaim, and ownership-verified `DeleteProject`. |
+| Project settings | Behavior and auto-resolve, allowed domains, inbound filters, PII, grouping/fingerprints, symbolication, notification subject/digests, source fetching, security token/header, and webhook TLS verification. |
+| Project children | Additional team access, issue ownership rules, Client Keys and public DSN output, HTTP/S3/GCS symbol sources, source-code mappings and CODEOWNERS, notification targets, and project-local alerts. |
+| `SentryAlertPolicy` | Reusable typed issue and metric alerts, team/suggested-assignee email, PagerDuty, GitHub issue actions, static/change/dynamic detection, and bounded Application Metrics expressions. |
+| `SentryCronMonitor` | Interval or five-field crontab schedules, timezone, check-in margin, maximum runtime, failure/recovery thresholds, owner team, enable/disable, Delete, and Retain. |
+| `SentryUptimeMonitor` | HTTP request configuration, Secret-backed headers/body, intervals/timeouts, response capture, thresholds, owner team, status/header/JSON assertions, enable/disable, Delete, and Retain. |
+
+### Version-specific surface
+
+| Surface | Sentry 24.7.1 | Sentry 26.10.1 |
+| --- | --- | --- |
+| Project lifecycle and common settings | Yes | Yes |
+| Legacy-compatible typed issue/static/change metric alerts | Yes | Yes, through the modern detector/workflow API |
+| Resolved/escalation workflows, issue priority/type filters | No | Yes |
+| Logs, Application Metrics, dynamic detection | No | Yes; dynamic detection additionally requires Seer |
+| Cron Monitors | Yes | Yes |
+| Uptime Monitors | No; rejected before mutation | Yes |
+
+The full field-by-field matrix is in the
+[configuration reference](docs/configuration.md#compatibility-summary). Complete manifests for
+both profiles are in [docs/examples](docs/examples/README.md).
 
 ## What it does not manage
 
@@ -88,6 +128,25 @@ operator creates the namespace-local `sentry-dsn` Secret when needed and publish
 under the key `checkout`. Advanced users can declare operator-owned Client Keys for independent
 rotation, rate limits, or loader settings and mark exactly one with `publishDSN: true`.
 
+## Examples for every CRD
+
+The versioned examples are deployable together after replacing the Sentry URL, organization, team,
+and optional integration catalog names. Use this index to find the resource without searching one
+large manifest:
+
+| Public kind | Sentry 24.7.1 example | Sentry 26.10.1 example | Full reference |
+| --- | --- | --- | --- |
+| `SentryConnection` | [Helm values](docs/examples/values-24.7.1.yaml) | [Helm values](docs/examples/values-26.10.1.yaml) | [Connection](docs/configuration.md#sentryconnection) |
+| `SentryAlertPolicy` | [Legacy alerts](docs/examples/manifests/sentry-24.7.1.yaml) | [Modern workflows](docs/examples/manifests/sentry-26.10.1.yaml) | [Policies and typed alerts](docs/configuration.md#sentryalertpolicy) |
+| `SentryProject` | [Legacy-compatible project](docs/examples/manifests/sentry-24.7.1.yaml) | [Modern project](docs/examples/manifests/sentry-26.10.1.yaml) | [Projects and child resources](docs/configuration.md#sentryproject) |
+| `SentryCronMonitor` | [Interval schedule](docs/examples/manifests/sentry-24.7.1.yaml) | [Crontab schedule](docs/examples/manifests/sentry-26.10.1.yaml) | [Cron Monitor](docs/configuration.md#sentrycronmonitor) |
+| `SentryUptimeMonitor` | Unsupported and rejected before mutation | [Request and assertions](docs/examples/manifests/sentry-26.10.1.yaml) | [Uptime Monitor](docs/configuration.md#sentryuptimemonitor) |
+
+The examples deliberately use every public kind. The 24.7.1 set avoids modern-only fields; the
+26.10.1 set demonstrates modern issue/metric alerts, all monitor assertion types, Secret-backed
+inputs, project security settings, Client Key/DSN management, ownership rules, symbol sources, and
+code mappings. See the complete reference before enabling destructive `DeleteProject` behavior.
+
 ## Install with Helm
 
 ### Create a Sentry API token
@@ -108,7 +167,7 @@ The tested self-hosted 26.10.1 Internal Integration UI does not expose a separat
 permission row. Modern alert workflow updates therefore use the organization write permission.
 Do not look for or attempt to add an `alerts:write` checkbox that is not present in this UI.
 
-| UI permission | Connection probe only | Recommended management | Full lifecycle |
+| UI permission | Connection probe only | Recommended management | Complete feature set |
 | --- | --- | --- | --- |
 | Organization | Read | Read & Write | Read & Write |
 | Integrations | No Access | No Access | Delete / Admin |
@@ -118,19 +177,23 @@ Do not look for or attempt to add an `alerts:write` checkbox that is not present
 | Event & Issue | No Access | No Access | No Access |
 | Release | No Access | No Access | No Access |
 
-Use **Recommended management** for `SentryProject`, `SentryAlertPolicy`, `SentryCronMonitor`, and
-`SentryUptimeMonitor` with `spec.lifecycle.onDelete: Retain`. It can create and update managed
-objects but cannot delete a Sentry project. Use **Full lifecycle** only when at least one project
-uses `spec.lifecycle.onDelete: DeleteProject`; Sentry requires project admin permission to delete a
-project. Full lifecycle also needs the dedicated **Integrations Delete/Admin** permission because
-Sentry's public code-mapping DELETE endpoint accepts `org:integrations` (or the broader
-`org:admin`) even when the token already has Project Admin. If the Internal Integration form does
-not show a separate **Integrations** row, select **Organization Admin** for the Full lifecycle
-profile; that legacy UI is the only way it exposes `org:integrations`. Do not enable Admin on every
-row. The exact least-privilege scope set used by acceptance is `org:read`, `org:write`,
-`org:integrations`, `team:read`, `project:read`, `project:write`, and `project:admin`.
+Use **Recommended management** when the operator will not delete Sentry projects or code mappings.
+Its effective scope set is `org:read`, `org:write`, `team:read`, `project:read`, and
+`project:write`. Add **Integrations Delete/Admin** (`org:integrations`) whenever code mappings are
+managed, because Sentry's public code-mapping DELETE endpoint requires that scope even when the
+token already has Project Write. Add **Project Admin** (`project:admin`) only when at least one
+project uses `spec.lifecycle.onDelete: DeleteProject`.
 
-The operator does not require member, event, or release access for its documented resource model.
+The complete operator feature set therefore uses exactly `org:read`, `org:write`,
+`org:integrations`, `team:read`, `project:read`, `project:write`, and `project:admin`; this is the
+least-privilege set used by physical acceptance, not an all-admin token. If an older Internal
+Integration form has no separate **Integrations** row, Organization Admin is the only UI choice
+that exposes `org:integrations`. Do not enable Admin on Member, Event & Issue, Release, or every
+other row.
+
+Use `spec.lifecycle.onDelete: Retain` for projects and `spec.onDelete: Retain` for monitors when
+remote deletion is not intended. The operator does not require member, event, or release access
+for its documented resource model.
 
 **Connection probe only** can verify `SentryConnection`, but all mutating resources will fail with
 permission-denied status. It is a diagnostic profile, not a usable installation profile.
@@ -190,14 +253,42 @@ helm upgrade --install sentry-operator ./charts/sentry-kubernetes-operator \
   -f values-production.yaml
 ```
 
+Verify the clean installation before applying application resources:
+
+```sh
+kubectl wait --for=condition=Established --timeout=60s \
+  crd/sentryconnections.sentryconfiguration.io \
+  crd/sentryprojects.sentryconfiguration.io \
+  crd/sentryalertpolicies.sentryconfiguration.io \
+  crd/sentrycronmonitors.sentryconfiguration.io \
+  crd/sentryuptimemonitors.sentryconfiguration.io
+
+kubectl wait --for=condition=Ready --timeout=120s \
+  sentryconnection/company-sentry
+kubectl get sentryconnection company-sentry -o yaml
+```
+
+The first command must report all five CRDs as established. The second succeeds only after the
+token, TLS connection, and exact organization slug have been verified against Sentry. If it times
+out, the `Ready=False` reason and message identify whether the failing input is the Secret/key,
+token authorization, organization slug, URL, private CA, or TLS handshake; see
+[status and troubleshooting](docs/configuration.md#status-and-troubleshooting).
+
+Helm installs CRDs from the chart's `crds/` directory before starting the controller. Helm keeps
+those CRDs during uninstall so custom resources are not silently destroyed; a later reinstall
+reuses them. Apply the versioned CRDs before a chart upgrade as described in the
+[upgrade guide](docs/upgrades.md).
+
 The controller automatically creates one fixed `sentry-dsn` Secret in each application namespace
-that needs DSN publication. It patches only the key named after each `SentryProject` and never
-deletes the shared Secret. Existing Secret reads and writes are restricted to that exact name.
+that needs DSN publication. It patches only the key named after each `SentryProject`. Removing a
+publisher removes only that key; the Secret itself is deleted only when it is empty and carries the
+operator-created `sentryconfiguration.io/dsn-output=true` label. An unlabelled or shared Secret is
+preserved. Existing Secret get/update/delete access is restricted to the exact `sentry-dsn` name.
 Kubernetes cannot constrain Secret `create` authorization by `resourceNames`, so the ClusterRole
-contains a create-only Secret rule; controller code fixes the created name to `sentry-dsn` and has
-no cluster-wide Secret list, watch, or delete permission. Optional project inputs and Uptime
-request values still use the separately pre-created, read-only `sentry-project-inputs` and
-`sentry-uptime-inputs` Secrets.
+contains a create-only Secret rule; controller code fixes the created name to `sentry-dsn`. The
+operator has no Secret list/watch permission and cannot delete a differently named Secret.
+Optional project inputs and Uptime request values use the separately pre-created, read-only
+`sentry-project-inputs` and `sentry-uptime-inputs` Secrets.
 
 ## Ownership and adoption
 
@@ -211,6 +302,7 @@ active installation does when the requested slug already exists without recogniz
 
 - [Quickstart](docs/quickstart.md)
 - [Complete CRD configuration reference](docs/configuration.md)
+- [Versioned examples for every CRD](docs/examples/README.md)
 - [Physical acceptance runbook](docs/acceptance-runbook.md)
 - [Upgrade and rollback policy](docs/upgrades.md)
 - [Development runbook](docs/development-runbook.md)

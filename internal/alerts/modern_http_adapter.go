@@ -482,7 +482,7 @@ func (a *ModernHTTPAdapter) Update(ctx context.Context, adapter, organization, p
 		return Observed{}, err
 	}
 	if workflow.ID != identity.Workflow {
-		if err := a.deleteWorkflowIfUnlinked(ctx, organization, identity.Workflow); err != nil {
+		if err := a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, identity.Workflow); err != nil {
 			return Observed{}, err
 		}
 		identity.Workflow = workflow.ID
@@ -513,7 +513,7 @@ func (a *ModernHTTPAdapter) SetEnabled(ctx context.Context, adapter, organizatio
 			return Observed{}, splitErr
 		}
 		identity.Workflow = newWorkflow.ID
-		if err := a.deleteWorkflowIfUnlinked(ctx, organization, pair.workflow.ID); err != nil {
+		if err := a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, pair.workflow.ID); err != nil {
 			return Observed{}, err
 		}
 	} else if err := a.putEnabled(ctx, organization, "workflows", identity.Workflow, enabled); err != nil {
@@ -553,7 +553,7 @@ func (a *ModernHTTPAdapter) Delete(ctx context.Context, adapter, organization, p
 		if err := a.deleteOne(ctx, organization, "detectors", identity.Detector); err != nil {
 			return err
 		}
-		return a.deleteWorkflowIfUnlinked(ctx, organization, identity.Workflow)
+		return a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, identity.Workflow)
 	}
 	return a.deleteOne(ctx, organization, "workflows", identity.Workflow)
 }
@@ -797,13 +797,23 @@ func (a *ModernHTTPAdapter) findReusableWorkflow(ctx context.Context, organizati
 	return modernWorkflowResponse{}, nil
 }
 
-func (a *ModernHTTPAdapter) deleteWorkflowIfUnlinked(ctx context.Context, organization, identity string) error {
+func (a *ModernHTTPAdapter) deleteWorkflowIfUnlinked(ctx context.Context, organization, projectSlug, identity string) error {
 	workflow, found, err := a.getWorkflow(ctx, organization, identity)
 	if err != nil || !found {
 		return err
 	}
-	if len(workflow.DetectorIDs) != 0 {
-		return nil
+	// Sentry may keep deleted detector IDs in workflow.detectorIds. Treat that
+	// field only as a candidate list and verify live detector relationships from
+	// the project detector collection before preserving a shared workflow.
+	path := organizationPath(organization) + "detectors/?project=" + url.QueryEscape(projectSlug) + "&type=metric_issue"
+	detectors, err := sentryapi.CollectPages[modernDetectorResponse](ctx, a.Client, path, "list-modern-detectors-for-workflow-cleanup")
+	if err != nil {
+		return err
+	}
+	for _, detector := range detectors {
+		if containsID(detector.WorkflowIDs, workflow.ID) {
+			return nil
+		}
 	}
 	return a.deleteOne(ctx, organization, "workflows", identity)
 }

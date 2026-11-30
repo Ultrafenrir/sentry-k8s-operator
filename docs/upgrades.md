@@ -54,10 +54,44 @@ not migrate or delete the legacy Secret because it cannot prove that no older co
 consumer still uses it. Remove `sentry-dsns` through the application's normal Secret-management
 process only after consumers have switched to `sentry-dsn`.
 
+## Compatibility value migration
+
+The current CRD uses the visible Sentry versions directly:
+
+| Previous value | Current value |
+| --- | --- |
+| `legacy-24.7.1` | `24.7.1` |
+| `modern-26.10.1` | `26.10.1` |
+
+The old controller and CRD do not accept the current values, and the current controller does not
+accept the prefixed values. Stop the old controller, apply the generated current CRDs, patch every
+`SentryConnection.spec.compatibility.alerts` value, and then upgrade the Helm release. Do not
+attempt to change the value before installing the new CRD. `make verify-upgrade` executes this
+ordering and fails if the connection, project binding, or remote project is duplicated.
+
+## Protected state and audit migration
+
+Earlier alpha builds wrote one `sentry-audit-*` Secret per mutation. The current controller emits
+bounded structured `mutation-audit` logs instead. On startup it deletes only Secrets that have all
+three legacy audit proofs: the `sentry-audit-` name prefix, the `mutation-audit` record-type label,
+and the expected operator managed-by label. Project/monitor bindings, manager claims, and operation
+journals are not selected or deleted.
+
+Retained projects now keep one credential-free manager claim so the same namespace/name can reclaim
+the exact remote project while `unmanagedProjects: Reject` remains enabled. This protected-state
+semantic is not safe to roll back to a controller that deletes retained claims. Back up the
+operator namespace before upgrade and verify one claim plus no live project binding while the CR is
+absent.
+
+The chart grants Secret delete only for the exact `sentry-dsn` name. This permits cleanup of an
+empty operator-created DSN output after Retain or project deletion without granting arbitrary
+Secret deletion. Verify the rendered ClusterRole and the service account's effective RBAC as part
+of upgrade review.
+
 `make verify-upgrade` automates the current compatibility lane from commit
 `9567f58b6c7361f6701bbdbce60772c7d6437c32` (chart `0.2.0-alpha.1`) to the current chart. It uses an
 isolated kind cluster, verifies remote and protected-state counts after every transition, rejects
-unsafe controller log evidence, exercises guarded deletion, and restores the original kubectl
-context. Change `PREVIOUS_REF` only when cutting a release whose immediate supported predecessor is
-different.
+unsafe controller log evidence, migrates the compatibility profile value, exercises guarded
+deletion, and restores the original kubectl context (or clears it when none existed). Change
+`PREVIOUS_REF` only when cutting a release whose immediate supported predecessor is different.
 

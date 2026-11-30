@@ -5,11 +5,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+
+	sentryv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/validation"
 )
 
 func TestClusterSecretRBACIsRestrictedToFixedNamespaceSecrets(t *testing.T) {
@@ -96,6 +101,83 @@ func TestHelmChartContainsEveryControllerCRD(t *testing.T) {
 		if !found {
 			t.Errorf("chart is missing CRD kind %q", kind)
 		}
+	}
+}
+
+func TestVersionedDocumentationExamplesMatchPublicValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		path    string
+		profile sentryv1alpha1.AlertCompatibilityProfile
+		kinds   map[string]int
+	}{
+		{
+			path: "../../docs/examples/manifests/sentry-24.7.1.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry24,
+			kinds: map[string]int{"SentryAlertPolicy": 1, "SentryProject": 1, "SentryCronMonitor": 1},
+		},
+		{
+			path: "../../docs/examples/manifests/sentry-26.10.1.yaml", profile: sentryv1alpha1.AlertCompatibilitySentry26,
+			kinds: map[string]int{"SentryAlertPolicy": 1, "SentryProject": 1, "SentryCronMonitor": 1, "SentryUptimeMonitor": 1},
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(filepath.Base(test.path), func(t *testing.T) {
+			found := map[string]int{}
+			for _, object := range readManifestObjects(t, test.path) {
+				found[object.GetKind()]++
+				switch object.GetKind() {
+				case "SentryAlertPolicy":
+					resource := &sentryv1alpha1.SentryAlertPolicy{}
+					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {
+						t.Fatal(err)
+					}
+					if err := validation.AlertPolicy(resource.Spec); err != nil {
+						t.Fatalf("%s/%s: %v", object.GetKind(), object.GetName(), err)
+					}
+					alerts := resource.Spec.Alerts
+					if err := validation.ProjectCompatibility(sentryv1alpha1.SentryProjectSpec{Alerts: &alerts}, test.profile); err != nil {
+						t.Fatalf("%s/%s compatibility: %v", object.GetKind(), object.GetName(), err)
+					}
+				case "SentryProject":
+					resource := &sentryv1alpha1.SentryProject{}
+					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {
+						t.Fatal(err)
+					}
+					if err := validation.Project(resource.Spec); err != nil {
+						t.Fatalf("%s/%s: %v", object.GetKind(), object.GetName(), err)
+					}
+					if err := validation.ProjectCompatibility(resource.Spec, test.profile); err != nil {
+						t.Fatalf("%s/%s compatibility: %v", object.GetKind(), object.GetName(), err)
+					}
+				case "SentryCronMonitor":
+					resource := &sentryv1alpha1.SentryCronMonitor{}
+					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {
+						t.Fatal(err)
+					}
+					if err := validation.CronMonitor(resource.Spec); err != nil {
+						t.Fatalf("%s/%s: %v", object.GetKind(), object.GetName(), err)
+					}
+				case "SentryUptimeMonitor":
+					if test.profile != sentryv1alpha1.AlertCompatibilitySentry26 {
+						t.Fatalf("%s is documented for unsupported profile %s", object.GetKind(), test.profile)
+					}
+					resource := &sentryv1alpha1.SentryUptimeMonitor{}
+					if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, resource); err != nil {
+						t.Fatal(err)
+					}
+					if err := validation.UptimeMonitor(resource.Spec); err != nil {
+						t.Fatalf("%s/%s: %v", object.GetKind(), object.GetName(), err)
+					}
+				default:
+					t.Fatalf("unsupported documented kind %q", object.GetKind())
+				}
+			}
+			if !reflect.DeepEqual(found, test.kinds) {
+				t.Fatalf("documented kinds = %v, want %v", found, test.kinds)
+			}
+		})
 	}
 }
 

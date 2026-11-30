@@ -35,7 +35,7 @@ import (
 func TestModernHTTPAdapterFullMetricIssueLifecycle(t *testing.T) {
 	t.Parallel()
 
-	remote := &modernTestRemote{}
+	remote := &modernTestRemote{staleWorkflowDetectorIDs: true}
 	server := httptest.NewTLSServer(http.HandlerFunc(remote.serveHTTP))
 	defer server.Close()
 	adapter := &ModernHTTPAdapter{
@@ -385,6 +385,7 @@ type modernTestRemote struct {
 	loseDetectorResponseOnce                                           bool
 	forceDetectorOnCreate                                              bool
 	dropConditionGroup                                                 bool
+	staleWorkflowDetectorIDs                                           bool
 	seerUnavailable                                                    bool
 	seerProbes                                                         int
 }
@@ -494,7 +495,7 @@ func (r *modernTestRemote) serveHTTP(w http.ResponseWriter, request *http.Reques
 
 func (r *modernTestRemote) workflowResponse() modernWorkflowResponse {
 	detectors := []string{}
-	if r.detectorExists {
+	if r.detectorExists || r.staleWorkflowDetectorIDs {
 		detectors = []string{"202"}
 	}
 	response := modernWorkflowResponse{}

@@ -48,10 +48,19 @@ the source integration's Code Mappings tab. For each alert, inspect both the det
 workflow. Sentry's automatically created Error Monitor is deliberately unmanaged and must remain
 untouched.
 
+Delete a consumed `SentryAlertPolicy` on both compatibility profiles. The policy finalizer must
+remain while policy-owned targets and alerts are being removed. For 26.10.1, count both detectors
+and workflows before and after deletion: shared workflows must remain while a live detector uses
+them and must reach zero after the final detector is gone, even if Sentry returns stale IDs in
+`workflow.detectorIds`. Recreate the same policy and require the original alert count with no
+duplicate detector or workflow.
+
 Cron acceptance must verify schedule, timezone when using crontab, grace period, maximum runtime,
 failure and recovery tolerances, owner, and enabled state. Application check-in emission remains
 outside the controller. A successful and a failed check-in transition require a healthy Relay and
-monitor ingestion pipeline.
+monitor ingestion pipeline. On Delete, require the finalizer and protected binding to remain for a
+continuous 30-second verified-absence window; a `pending_deletion` tombstone or absence from only
+the active list is not sufficient evidence.
 
 Uptime acceptance must verify project, environment, URL, method, interval, timeout, header and body
 values sourced from the fixed Secret, sampling, failure and recovery tolerances, owner, enabled
@@ -80,6 +89,12 @@ project and one protected binding while the previous controller is stopped, the 
 survive a current-controller restart and remove the remote fixture through guarded deletion. A
 binary rollback across this explicitly breaking alpha API migration is not supported.
 
+Run `make verify-helm-lifecycle` to create a separate empty kind cluster. The first Helm install
+must establish all five CRDs before the controller starts, reach `ConnectionVerified`, and contain
+no missing-kind log. Uninstall must remove release-owned resources while retaining the CRDs, as
+required by Helm's `crds/` contract. A second install must reach the same healthy state. The target
+deletes its successful temporary cluster and never writes the token into a manifest or log.
+
 ## Restart and state recovery
 
 After all resources are Ready, restart the operator three times. Wait for leader election and all
@@ -99,6 +114,8 @@ A release candidate passes only when all of the following are true:
 - create, update, disable, delete, Retain, three restarts, and post-restart mutation have passed;
 - every public setting has browser evidence, with the one documented Uptime API-only exception;
 - no duplicate, orphaned, or reassigned managed object exists;
+- both versioned examples pass cross-field/profile validation, Helm lint/render, and server-side
+  generated-CRD admission;
 - `make test`, `make lint`, `make verify-english`, and `git diff --check` pass;
 - the 24.7.1 stand is stopped and exactly one working 26.10.1 stand remains.
 

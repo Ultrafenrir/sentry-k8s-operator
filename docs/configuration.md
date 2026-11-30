@@ -6,10 +6,17 @@ choose values and what the operator owns.
 
 ## Common rules
 
-- `SentryConnection` and `SentryAlertPolicy` are cluster-scoped. `SentryProject`,
-  `SentryCronMonitor`, and `SentryUptimeMonitor` are namespaced.
-- The default Helm chart installs the operator and one connection. Application teams own project
-  and policy instances.
+| Kind | Scope | Typical owner | Remote deletion control |
+| --- | --- | --- | --- |
+| `SentryConnection` | Cluster | Platform team | Kubernetes object only; it never deletes the organization. |
+| `SentryAlertPolicy` | Cluster | Platform or delegated policy team | Finalizer removes policy-owned rules from consuming projects. |
+| `SentryProject` | Namespace | Application team | `spec.lifecycle.onDelete`: `Retain` or `DeleteProject`. |
+| `SentryCronMonitor` | Namespace | Application team | `spec.onDelete`: `Retain` or `Delete`. |
+| `SentryUptimeMonitor` | Namespace | Application team | `spec.onDelete`: `Retain` or `Delete`. |
+
+The default Helm chart installs the operator, all five CRDs, and one connection. Project, policy,
+and monitor instances are applied separately; Kubernetes RBAC decides which teams may create each
+cluster-scoped or namespaced kind.
 - An omitted optional field is unmanaged. For owned maps and lists, an explicitly empty value
   removes only children previously created and protected by this operator.
 - Cross-field and Sentry-version checks run in the controller before external mutation. The CRDs
@@ -373,6 +380,7 @@ spec:
 | --- | --- |
 | `spec.sentry` | Connection name. |
 | `spec.alertPolicy` | Optional reusable policy name. |
+| `spec.alertPolicies` | Optional ordered list of reusable policies. It is mutually exclusive with `alertPolicy`; duplicate effective destination or alert keys fail closed. |
 | `spec.team` | Required Sentry team slug used for deterministic creation and project ownership. |
 | `spec.platform` | Optional create-time Sentry SDK platform hint. |
 | `spec.displayName` | Optional UI name; it does not change the stable slug. The slug is used when this field is omitted. |
@@ -424,8 +432,10 @@ omitted are unmanaged. `logsAndMetrics` and `userFeedback` require the modern pr
 For the normal single-key project, omit `clientKeys`: Sentry creates its default Client Key and the
 operator automatically publishes that key's public DSN. With multiple keys, exactly one managed
 entry may set `publishDSN: true`. The operator creates `sentry-dsn` when missing, writes only the
-public DSN under the `SentryProject` name, and preserves all other keys and metadata. It never
-deletes the shared Secret.
+public DSN under the `SentryProject` name, and preserves all other keys and metadata. Removing a
+publisher removes only its project key. The Secret is deleted only when it becomes empty and has
+the operator-created `sentryconfiguration.io/dsn-output=true` label; an unlabelled or shared Secret
+is preserved.
 
 To publish a Client Key that is managed outside the operator:
 
@@ -650,6 +660,12 @@ monitor configuration. Sentry's public monitor API also has no description field
 `onDelete: Delete` verifies the protected remote identity and deletes it. `Retain` leaves the
 remote monitor in Sentry and releases only protected operator state.
 
+Sentry 24.7.1 accepts Cron deletion asynchronously: the direct object becomes a
+`pending_deletion` tombstone and disappears from active project lists before background deletion
+finishes. The operator keeps the finalizer and protected binding, verifies both direct and list
+views, retries if the monitor becomes active again, and requires a continuous 30-second deleted
+window before reporting `DeletionVerified` and releasing the CR.
+
 ## `SentryUptimeMonitor`
 
 Uptime uses the experimental Sentry 26 API and is rejected on the legacy compatibility profile.
@@ -711,6 +727,9 @@ Sentry 26.10.1 does not render `responseCaptureEnabled` in its edit form. The co
 round-trips and verifies the field through the public API; physical acceptance verifies every other
 field in the browser and this one field through read-after-write API evidence.
 
+Uptime `Delete` uses the same protected-identity and continuous deletion verification contract as
+Cron. `Retain` removes only the operator binding and keeps the remote Uptime monitor.
+
 ## Compatibility summary
 
 | Feature | `24.7.1` | `26.10.1` |
@@ -731,6 +750,28 @@ field in the browser and this one field through read-after-write API evidence.
 Compatibility is validated before Sentry mutation. A field appearing in the Sentry UI is not a
 guarantee that the self-hosted backend enabled the required service.
 
+## Protected state, finalizers, and audit logs
+
+The operator namespace contains bounded protected Secrets for project bindings, slug claims,
+monitor bindings, and active mutation journals. These records contain remote identities and
+ownership evidence, are not public API, and must be included in the cluster's protected backup.
+Do not edit or decode them during normal operation. Successful steady state prunes obsolete
+journals; an ambiguous submitted mutation is retained until exact read-after-write evidence makes
+retry or cleanup safe.
+
+The operator does not create one audit Secret per event. External mutations emit structured
+`mutation-audit` log entries with `component`, `action`, `outcome`, `reason`, `localResource`, and
+bounded `revision` fields. They never contain API tokens, Secret values, DSNs, raw response bodies,
+or protected remote identities.
+
+Project, policy, and monitor finalizers protect only verified remote ownership and bounded cleanup.
+An invalid spec or an unverified create outcome does not make a CR undeletable: the controller
+cleans the local binding/claim when it cannot prove a remote mutation, or reports the exact remote
+ownership evidence that must be restored. Policy deletion keeps its finalizer until every
+policy-owned destination and alert is removed. Modern metric workflows may be shared by multiple
+detectors; cleanup verifies live detector relationships rather than trusting Sentry's potentially
+stale `workflow.detectorIds` list, and deletes the workflow after its final live detector is gone.
+
 ## Status and troubleshooting
 
 Start with the top-level `Ready` condition and compare `metadata.generation` with
@@ -747,14 +788,43 @@ kubectl -n payments get sentrycronmonitor,sentryuptimemonitor
 settings, access, ownership, destinations, alerts, code mappings, and symbol sources. Child maps in
 status contain bounded state and reason values but never external IDs or credentials.
 
+### Ready contract by kind
+
+| Kind | Successful condition | Additional status to inspect |
+| --- | --- | --- |
+| `SentryConnection` | `Ready=True`, reason `ConnectionVerified` | Observed organization, effective regional role, and observed fencing revision. |
+| `SentryAlertPolicy` | `Ready=True`, reason `PolicyValid`; separate `RolloutComplete=True` | `status.rollout` counts desired, ready, failed, and pending consuming projects. |
+| `SentryProject` | `Ready=True`, reason `ProjectVerified`; separate `ProjectReady=True` | Component conditions and bounded child maps identify the exact failing setting, target, rule, key, source, or mapping. |
+| `SentryCronMonitor` | `Ready=True`, reason `MonitorReady` | `status.externalURL` is set only after verified remote read-back. |
+| `SentryUptimeMonitor` | `Ready=True`, reason `MonitorReady` | The same verified read-back contract as Cron; legacy profiles return `SpecIncompatible` before mutation. |
+
+Every terminal spec, credential, permission, compatibility, or missing-reference failure sets
+`Ready=False` with a stable reason and an actionable message containing the concrete field or
+reference. A retryable Sentry outage or an ambiguous submitted mutation remains visible as a
+pending/recovery reason and is retried without inventing success. Routine successful reconciles are
+compact INFO records; full component maps and controller internals are DEBUG-only.
+
 Common reasons:
 
-- `ConnectionNotReady`: fix connection credentials, URL, organization, or transport first.
-- `ComponentNotReady`: inspect the individual component conditions and child status maps.
-- `AuthorizationChanged` or `ExternalObjectReplaced`: the protected external identity no longer
-  matches; the operator fails closed instead of adopting a different object.
-- `*RecoveryPending`: an interrupted mutation is ambiguous and requires the exact remote object to
-  become observable; the operator does not blindly retry a create.
-- `RolloutIncomplete`: at least one consuming project has not applied the policy generation.
+- `CredentialsRejected`: Sentry returned HTTP 401; rotate the referenced token.
+- `OrganizationAccessDenied`: the token authenticated but lacks access to the named organization.
+- `OrganizationNotFoundOrInaccessible`: verify the exact organization slug and token visibility.
+- `TLSCertificateRejected`, `TLSHandshakeFailed`, or `CABundleInvalid`: correct the URL/port,
+  certificate hostname, or the exact referenced CA Secret/key. A malformed PEM is never reported as
+  a generic connection failure.
+- `AlertPolicyNotFound`, `AlertPolicySentryMismatch`, or `PolicyLocalConflict`: the message names
+  the policy/reference and whether to create, remove, or rename it.
+- `SpecInvalid` or `SpecIncompatible`: the message includes the exact rejected field path and the
+  selected compatibility profile.
+- `AlertDestinationUnavailable`, `CodeMappingRepositoryUnavailable`, or a missing-team reason:
+  status names the readable local reference; correct the connection catalog, team, or action.
+- `AuthorizationChanged`, `OwnershipConflict`, or `ExternalObjectReplaced`: protected ownership no
+  longer matches; the operator fails closed instead of adopting or deleting a different object.
+- `*RecoveryPending` or `AlertVerificationFailed`: an interrupted mutation is ambiguous and the
+  exact remote object must become observable; the operator does not blindly repeat a create.
+- `DeletionVerificationPending`: Sentry accepted deletion but the protected object has not yet
+  passed the stable absence window. The finalizer remains intentionally.
+- `RolloutIncomplete`: at least one consuming project has not applied the policy generation; inspect
+  `status.rollout` and the named projects.
 
 Plain HTTP and skipped TLS verification are development exceptions, not production defaults.

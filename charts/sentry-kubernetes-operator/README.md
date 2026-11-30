@@ -11,9 +11,11 @@ in the Helm release namespace; do not put the token in values. See the repositor
 [README](../../README.md) for a complete installation command and values example.
 
 The controller creates `sentry-dsn` in an application namespace when DSN publication first needs
-it, then patches only the key named after each `SentryProject`. It never deletes the shared Secret.
-Kubernetes cannot restrict Secret creation by `resourceNames`, so chart RBAC grants create-only
-access for Secrets while restricting reads and updates to the exact `sentry-dsn` name.
+it, then patches only the key named after each `SentryProject`. It deletes the Secret only when it
+is empty and carries the operator-created `sentryconfiguration.io/dsn-output=true` label; unlabelled
+or shared Secrets are preserved. Kubernetes cannot restrict Secret creation by `resourceNames`, so
+chart RBAC grants create-only access for Secrets while restricting get, update, and delete to the
+exact `sentry-dsn` name. The service account cannot delete a differently named Secret.
 
 `controllerMonitoring.enabled=true` additionally renders a Prometheus Operator `ServiceMonitor`.
 The scrape endpoint is plain HTTP.

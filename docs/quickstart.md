@@ -1,8 +1,9 @@
 # Quickstart
 
-The chart installs a `SentryConnection`, but applications own their `SentryProject` and
-`SentryAlertPolicy`, `SentryCronMonitor`, and `SentryUptimeMonitor` resources and should ship them
-in their own charts.
+The chart installs a `SentryConnection`. Application charts normally ship their namespaced
+`SentryProject`, `SentryCronMonitor`, and `SentryUptimeMonitor` resources. A cluster-scoped
+`SentryAlertPolicy` can be owned centrally or delegated through Kubernetes RBAC and referenced by
+many projects.
 
 Kubernetes RBAC controls who may create a namespaced project. The primary team and any additional
 team access are declared on the project. The example below uses only team email, so it does not
@@ -88,3 +89,6 @@ The Cron Monitor becomes ready separately;
 application code is responsible for emitting its check-ins. See
 [configuration.md](configuration.md) for every supported field, compatibility rules, and status
 reasons.
+
+For complete version-specific examples covering every CRD, use
+[the 24.7.1 and 26.10.1 example sets](examples/README.md).

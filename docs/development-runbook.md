@@ -13,6 +13,7 @@ make help
 make generate manifests
 make test
 make lint
+make verify-helm-lifecycle
 make verify-english
 git diff --check
 ```
@@ -25,6 +26,11 @@ helm template my-sentry-operator charts/sentry-kubernetes-operator \
   --namespace observability \
   --include-crds
 ```
+
+The repository's versioned examples are under `docs/examples`. `make test` decodes every CR into
+the public Go types and runs cross-field plus 24.7.1/26.10.1 compatibility validation. `make
+helm-lint` lints and renders both example values files. For a release candidate, also apply each
+manifest with `kubectl apply --dry-run=server` against the generated CRDs.
 
 Build the release image with
 `make docker-build IMG=ultrafenrir/sentry-k8s-operator:v0.1.0`.
@@ -62,6 +68,8 @@ only the catalog result. Run `make verify-upgrade` to build the pinned previous 
 it in an isolated kind cluster, migrate the breaking alpha `SentryProject` schema while the old
 controller is stopped, restart the current controller, and verify guarded remote deletion. The
 target restores the caller's kubectl context and deletes its successful temporary cluster.
+Run `make verify-helm-lifecycle` separately to prove a brand-new chart install creates all five
+CRDs before controller startup and that uninstall/reinstall follows Helm's CRD retention contract.
 
 The selected core-service list is version-specific. Sentry 24.7.1 does not define the
 `pgbouncer` or `seaweedfs` Compose services that are part of the 26.10.1 core profile.
