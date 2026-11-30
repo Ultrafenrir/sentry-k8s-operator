@@ -81,7 +81,7 @@ example link.
 | Access and source ownership | Additional project teams, issue ownership and auto-assignment, GitHub/GitHub Enterprise code mappings, optional CODEOWNERS import and synchronization. |
 | Client Keys and DSN | Select an existing key or own multiple keys; active state, rotation revision, rate limits, loader options, one public DSN publisher, and shared `sentry-dsn` Secret maintenance. |
 | Alert destinations | Catalog-bound Slack channels and PagerDuty services at policy or project scope; missing or changed readable references fail with an actionable status. |
-| Typed alerts | Reusable policy alerts or project-local alerts; issue triggers/filters; error, transaction, logs, and bounded Application Metrics; static/change/dynamic detection; email, Slack, PagerDuty, and GitHub issue actions. |
+| Typed alerts | Reusable policy alerts or project-local alerts; issue triggers/filters; error, transaction, logs, and bounded Application Metrics; static/change detection plus dynamic detection only when the target exposes Seer; email, Slack, PagerDuty, and GitHub issue actions. |
 | `SentryCronMonitor` | Interval or five-field crontab schedule, timezone, check-in margin, maximum runtime, failure/recovery thresholds, owner team, enable/disable, `Delete`, and `Retain`. |
 | `SentryUptimeMonitor` | GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS request, Secret-backed headers/body, interval/timeout, trace sampling, response capture, environment, thresholds, owner team, status/header/JSON assertions, enable/disable, `Delete`, and `Retain`. |
 
@@ -92,7 +92,8 @@ example link.
 | Project lifecycle and common settings | Yes | Yes |
 | Legacy-compatible typed issue/static/change metric alerts | Yes | Yes, through the modern detector/workflow API |
 | Resolved/escalation workflows, issue priority/type filters | No | Yes |
-| Logs, Application Metrics, dynamic detection | No | Yes; dynamic detection additionally requires Seer |
+| Logs and Application Metrics | No | Yes |
+| Dynamic detection | No | Sentry SaaS or another target with working Seer; official self-hosted Sentry does not include Seer |
 | Cron Monitors | Yes | Yes |
 | Uptime Monitors | No; rejected before mutation | Yes |
 

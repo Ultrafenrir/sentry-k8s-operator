@@ -18,6 +18,8 @@ The modern alert adapter also supports a bounded Application Metrics selector an
 equation without exposing raw Sentry query syntax. Local acceptance ingests counter, gauge, and
 distribution fixtures through the official SDK and verifies their catalog visibility. Dynamic
 detection probes Seer before mutation and reports a stable unavailable reason on the local stand.
+Sentry's official self-hosted distribution does not include Seer, so positive dynamic detection is
+a conditional Sentry SaaS capability rather than part of the accepted self-hosted 26.10.1 surface.
 Modern issue workflows also support a typed, catalog-bound GitHub or GitHub Enterprise issue
 action. The connection owns readable integration and repository aliases; the project and policy
 never carry numeric integration IDs.

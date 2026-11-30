@@ -54,8 +54,11 @@ and the generated CRDs are the Kubernetes admission schema.
 `24.7.1` and `26.10.1` are exact compatibility profiles, not prefixes and not inferred version
 ranges. Common project, Client Key, access, ownership, code-mapping, symbol-source, issue-alert,
 metric-alert, and Cron functionality is available on both profiles. Modern issue workflows, logs,
-Application Metrics, dynamic detection, modern-only project settings, and Uptime require the
-`26.10.1` profile. Dynamic detection also requires a working Seer deployment.
+Application Metrics, modern-only project settings, and Uptime require the `26.10.1` profile.
+Dynamic detection additionally requires a target that actually exposes Seer. Sentry's official
+self-hosted distribution does not include Seer, so a self-hosted 26.10.1 target reports
+`DynamicDetectionUnavailable`; this conditional path is intended for Sentry SaaS or another
+deployment with working Seer.
 
 Use the [field-level compatibility table](configuration.md#compatibility-summary) before copying a
 field between profiles. A profile mismatch is reported as `SpecIncompatible` before an external

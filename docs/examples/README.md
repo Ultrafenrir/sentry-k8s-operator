@@ -11,10 +11,15 @@ Use the exact value accepted by the CRD:
 | Profile | Use it for | Do not expect |
 | --- | --- | --- |
 | `24.7.1` | Common project settings and children, legacy issue and metric alerts, Client Keys/DSN, Cron Monitors, adoption, Retain, and deletion. | Modern issue workflow features, logs, Application Metrics, dynamic detection, modern-only project settings, or Uptime. |
-| `26.10.1` | The common surface plus modern issue workflows, logs, Application Metrics, dynamic detection when Seer is available, modern project settings, and Uptime. | Automatic installation of Seer or third-party notification/source-code integrations. |
+| `26.10.1` | The common surface plus modern issue workflows, logs, Application Metrics, modern project settings, Uptime, and conditional dynamic detection on a target with Seer. | Seer on official self-hosted Sentry, or automatic installation of third-party notification/source-code integrations. |
 
 These are pinned compatibility profiles. The current API accepts only the version values shown in
 the table. Do not infer support for an untested release between the two profiles.
+
+Sentry's official self-hosted distribution does not include Seer. Consequently, copying a dynamic
+detection block to self-hosted 26.10.1 produces `DynamicDetectionUnavailable` rather than a Ready
+alert. The versioned 26.10.1 examples use physically accepted static/change detection; dynamic
+detection remains conditional on a Sentry SaaS or otherwise Seer-enabled target.
 
 ## Coverage index
 

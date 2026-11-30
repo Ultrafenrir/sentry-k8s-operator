@@ -130,7 +130,7 @@ prove that Slack, PagerDuty, or GitHub delivered an external notification.
 | Surface | 24.7.1 | 26.10.1 |
 | --- | --- | --- |
 | Presets | Error count, affected users, throughput, duration, failure rate, and largest contentful paint. | Same plus crash-free sessions/users, logs, and Application Metrics. |
-| Detection | Static and percentage change. | Static, change, and dynamic when Seer is available. |
+| Detection | Static and percentage change. | Static and change; dynamic only on Sentry SaaS or another target that actually exposes Seer. Official self-hosted Sentry does not include Seer. |
 | Application Metrics | Not supported. | Counter, gauge, and distribution terms; optional binary expression; bounded aggregation and unit. |
 | Thresholds | Direction, high, optional medium, and optional resolve threshold. | Same. |
 | Actions | Status-bound email, Slack, or PagerDuty. | Same. |
@@ -179,7 +179,7 @@ The `24.7.1` profile rejects Uptime configuration with `SpecIncompatible` before
 | Common issue alerts and static/change metric alerts | Yes | Yes |
 | Modern issue resolution/escalation/priority/type | No | Yes |
 | Logs and bounded Application Metrics | No | Yes |
-| Dynamic detection | No | Yes, when Seer is available |
+| Dynamic detection | No | Conditional: Sentry SaaS or another Seer-enabled target; unavailable on the official self-hosted distribution |
 | Modern filters, PII datasets, loader options, release auto-creation | No | Yes |
 | Cron Monitor | Yes | Yes |
 | Uptime Monitor | No | Yes |

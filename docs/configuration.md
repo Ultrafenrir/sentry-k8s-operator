@@ -270,8 +270,12 @@ detection:
 
 Directions are `above` or `below`. Dynamic responsiveness is `high`, `medium`, or `low`; dynamic
 direction is `above`, `below`, or `both`. Dynamic detection requires the modern profile and a Sentry
-deployment with the required Seer support. It is rejected when that backend capability is absent.
-The failure is reported as `DynamicDetectionUnavailable` before a workflow or detector is created.
+deployment with the required Seer support. Sentry SaaS exposes that service; the
+[official self-hosted distribution](https://develop.sentry.dev/self-hosted/#differences-between-self-hosted-and-saas)
+does not include Seer. A normal unavailable capability is rejected as
+`DynamicDetectionUnavailable` before a workflow or detector is created. A capability endpoint is
+not sufficient evidence by itself: acceptance also requires a saved detector with a non-null
+anomaly condition group and complete update/deletion lifecycle.
 
 The `application-metric` preset selects one exact catalog metric without accepting Sentry query
 syntax:
@@ -753,7 +757,7 @@ Cron. `Retain` removes only the operator binding and keeps the remote Uptime mon
 | Project lifecycle, teams, ownership, code mappings, client keys | Yes | Yes |
 | Common filters, event PII, grouping, symbols, notification defaults | Yes | Yes |
 | Typed issue and static/change metric alerts | Yes | Yes |
-| Dynamic metric detection | No | Requires Seer support |
+| Dynamic metric detection | No | Conditional on a real Seer backend; unavailable on official self-hosted Sentry |
 | `logs` metric preset | No | Yes |
 | Bounded Application Metrics detector | No | Yes |
 | Log/application-metric filters and PII datasets | No | Yes |
