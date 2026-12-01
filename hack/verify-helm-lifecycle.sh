@@ -6,8 +6,10 @@ CLUSTER_NAME=${CLUSTER_NAME:-sko-helm-lifecycle}
 KUBERNETES_IMAGE=${KUBERNETES_IMAGE:-kindest/node:v1.35.0}
 SENTRY_URL=${SENTRY_URL:-http://host.docker.internal:26101}
 SENTRY_ORGANIZATION=${SENTRY_ORGANIZATION:-sko-live-26-10-1}
+SENTRY_COMPATIBILITY=${SENTRY_COMPATIBILITY:-26.10.1}
 TOKEN_FILE=${TOKEN_FILE:-.cache/sentry-self-hosted/tokens/26.10.1.token}
 KEEP_LIFECYCLE_CLUSTER=${KEEP_LIFECYCLE_CLUSTER:-false}
+SKIP_IMAGE_BUILD=${SKIP_IMAGE_BUILD:-false}
 
 RELEASE=helm-lifecycle
 OPERATOR_NAMESPACE=helm-lifecycle-system
@@ -58,7 +60,7 @@ install_release() {
 		--set-string sentryConnection.spec.credentials.tokenSecretRef.name=sentry-api-token \
 		--set-string sentryConnection.spec.credentials.tokenSecretRef.key=token \
 		--set-string sentryConnection.spec.projectManagement.unmanagedProjects=Reject \
-		--set-string sentryConnection.spec.compatibility.alerts=26.10.1 \
+		--set-string sentryConnection.spec.compatibility.alerts="${SENTRY_COMPATIBILITY}" \
 		--set sentryConnection.spec.transport.allowInsecureHTTP=true \
 		--wait --timeout 5m
 }
@@ -89,7 +91,11 @@ assert_install() {
 	echo "${stage}: CRDs=5; connection=Ready; controller log has no missing-kind error"
 }
 
-docker build -t "${IMAGE}" .
+if [ "${SKIP_IMAGE_BUILD}" = true ]; then
+	docker image inspect "${IMAGE}" >/dev/null
+else
+	docker build -t "${IMAGE}" .
+fi
 kind create cluster --name "${CLUSTER_NAME}" --image "${KUBERNETES_IMAGE}" --wait 180s
 kind load docker-image --name "${CLUSTER_NAME}" "${IMAGE}"
 kubectl --context "${CONTEXT}" create namespace "${OPERATOR_NAMESPACE}"

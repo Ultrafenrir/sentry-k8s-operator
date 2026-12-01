@@ -13,6 +13,7 @@ TOKEN_FILE=${TOKEN_FILE:-.cache/sentry-self-hosted/tokens/26.10.1.token}
 KEEP_UPGRADE_CLUSTER=${KEEP_UPGRADE_CLUSTER:-false}
 PREVIOUS_ALERT_COMPATIBILITY=${PREVIOUS_ALERT_COMPATIBILITY:-modern-26.10.1}
 CURRENT_ALERT_COMPATIBILITY=${CURRENT_ALERT_COMPATIBILITY:-26.10.1}
+SKIP_IMAGE_BUILD=${SKIP_IMAGE_BUILD:-false}
 
 RELEASE=sko-upgrade
 OPERATOR_NAMESPACE=sko-upgrade-system
@@ -92,8 +93,12 @@ assert_fixture() {
 
 echo "Preparing previous source ${PREVIOUS_REF}"
 git archive "${PREVIOUS_REF}" | tar -x -C "${TEMP_DIR}"
-docker build -t "${PREVIOUS_IMAGE}" "${TEMP_DIR}"
-docker build -t "${CURRENT_IMAGE}" .
+if [ "${SKIP_IMAGE_BUILD}" = true ]; then
+	docker image inspect "${PREVIOUS_IMAGE}" "${CURRENT_IMAGE}" >/dev/null
+else
+	docker build -t "${PREVIOUS_IMAGE}" "${TEMP_DIR}"
+	docker build -t "${CURRENT_IMAGE}" .
+fi
 
 kind create cluster --name "${CLUSTER_NAME}" --image "${KUBERNETES_IMAGE}" --wait 180s
 kind load docker-image --name "${CLUSTER_NAME}" "${PREVIOUS_IMAGE}" "${CURRENT_IMAGE}"

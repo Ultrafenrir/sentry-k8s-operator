@@ -70,6 +70,13 @@ controller is stopped, restart the current controller, and verify guarded remote
 target restores the caller's kubectl context and deletes its successful temporary cluster.
 Run `make verify-helm-lifecycle` separately to prove a brand-new chart install creates all five
 CRDs before controller startup and that uninstall/reinstall follows Helm's CRD retention contract.
+Override `SENTRY_URL`, `SENTRY_ORGANIZATION`, `SENTRY_COMPATIBILITY`, and `TOKEN_FILE` to run the
+same lifecycle against either exact self-hosted compatibility target.
+Set `SKIP_IMAGE_BUILD=true` only after tagging an already verified current-source image as
+`sentry-kubernetes-operator:helm-lifecycle-current`.
+The upgrade verifier accepts the same setting when both
+`sentry-kubernetes-operator:upgrade-previous` and
+`sentry-kubernetes-operator:upgrade-current` already contain the exact revisions under test.
 
 The selected core-service list is version-specific. Sentry 24.7.1 does not define the
 `pgbouncer` or `seaweedfs` Compose services that are part of the 26.10.1 core profile.
