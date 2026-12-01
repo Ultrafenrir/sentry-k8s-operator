@@ -80,6 +80,14 @@ dynamic acceptance requires a working Seer deployment, a non-null anomaly condit
 saved detector, Ready status, update/disable/re-enable, and normal cleanup with no orphan detector
 or workflow.
 
+For SaaS dynamic acceptance, set `SentryConnection.spec.url` to the organization's
+`links.regionUrl` and give the Internal Integration Alerts Read & Write in addition to the complete
+project-management permissions. A global SaaS URL may verify organization access while returning
+HTTP 401 from the region-local Seer probe. For self-hosted acceptance, keep the installation's own
+base URL: `GET /api/0/seer/models/` is the read-only preliminary check, but the saved detector's
+non-null anomaly condition group remains the authoritative proof. A model-list success alone is
+never sufficient.
+
 For a GitHub issue action, bootstrap a non-delivery source-code fixture and map it through
 `SentryConnection.spec.integrations.sourceCode`. Verify the workflow UI shows the GitHub action,
 the selected integration, and the Repository, Assignee, and Labels fields. Verify their exact saved

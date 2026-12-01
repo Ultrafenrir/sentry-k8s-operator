@@ -4,10 +4,13 @@ run:
 linters:
   default: none
   enable:
+    - containedctx
+    - contextcheck
     - ginkgolinter
     - govet
     - ineffassign
     - misspell
+    - noctx
     - unused
     - logcheck
   settings:

@@ -848,6 +848,28 @@ func TestSameSlugReplacementAndLostMarkerStopMutation(t *testing.T) {
 	}
 }
 
+func TestManagedConnectionURLChangeDoesNotLeaveOrphanClaim(t *testing.T) {
+	t.Parallel()
+
+	engine, _, store := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	if _, err := engine.Reconcile(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+
+	input.Connection.URL = "https://different-sentry.example/"
+	if _, err := engine.Reconcile(context.Background(), input); !IsReason(err, ReasonOwnershipLost) {
+		t.Fatalf("changed installation error = %v", err)
+	}
+	if _, err := store.GetClaim(context.Background(), "https://different-sentry.example", "company", "checkout"); !errors.Is(err, binding.ErrNotFound) {
+		t.Fatalf("changed installation left orphan claim: %v", err)
+	}
+	claim, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout")
+	if err != nil || claim.Claim.Manager.UID != "uid-one" {
+		t.Fatalf("original claim changed = %#v, %v", claim, err)
+	}
+}
+
 func TestStandbyRejectsUnprotectedManagedMarker(t *testing.T) {
 	t.Parallel()
 

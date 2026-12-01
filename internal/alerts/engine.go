@@ -851,6 +851,13 @@ func newBinding(observed Observed, desired Desired) binding.AlertBinding {
 }
 
 func reasonFor(err error) string {
+	// The dynamic-capability probe deliberately wraps the safe API error so logs
+	// retain the failed operation and HTTP status. Classify the capability first:
+	// otherwise a self-hosted Seer proxy failure is reported as an unactionable
+	// generic server error even though no detector mutation was attempted.
+	if errors.Is(err, ErrModernDynamicUnavailable) {
+		return "DynamicDetectionUnavailable"
+	}
 	var apiErr *sentryapi.APIError
 	if sentryapi.AsAPIError(err, &apiErr) {
 		return map[sentryapi.ErrorKind]string{
@@ -879,8 +886,6 @@ func reasonFor(err error) string {
 		return "AlertUpdateUnsupported"
 	case errors.Is(err, ErrAdapterUnavailable):
 		return "AlertAdapterUnavailable"
-	case errors.Is(err, ErrModernDynamicUnavailable):
-		return "DynamicDetectionUnavailable"
 	case errors.Is(err, ErrJournalConflict):
 		return "AlertIntentConflict"
 	case errors.Is(err, ErrMutationUnverified):

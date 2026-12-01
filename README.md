@@ -221,9 +221,11 @@ In the Sentry organization UI:
 4. Select one of the permission profiles below, save the integration, and copy the generated token
    from the **Tokens** section.
 
-The tested self-hosted 26.10.1 Internal Integration UI does not expose a separate **Alerts**
-permission row. Modern alert workflow updates therefore use the organization write permission.
-Do not look for or attempt to add an `alerts:write` checkbox that is not present in this UI.
+Sentry SaaS exposes a separate **Alerts** permission row. Select **Read & Write** whenever the
+operator manages reusable or project-local alerts; this adds `alerts:read` and `alerts:write`.
+The tested self-hosted 26.10.1 Internal Integration UI does not expose that row, so its modern
+alert workflow routes use the organization write permission. Do not look for an Alerts checkbox
+on a self-hosted form that does not provide one.
 
 | UI permission | Connection probe only | Recommended management | Complete feature set |
 | --- | --- | --- | --- |
@@ -231,23 +233,27 @@ Do not look for or attempt to add an `alerts:write` checkbox that is not present
 | Integrations | No Access | No Access | Delete / Admin |
 | Project | No Access | Read & Write | Admin |
 | Team | No Access | Read | Read |
+| Alerts | No Access | Read & Write on SaaS | Read & Write on SaaS |
 | Member | No Access | No Access | No Access |
 | Event & Issue | No Access | No Access | No Access |
 | Release | No Access | No Access | No Access |
 
 Use **Recommended management** when the operator will not delete Sentry projects or code mappings.
 Its effective scope set is `org:read`, `org:write`, `team:read`, `project:read`, and
-`project:write`. Add **Integrations Delete/Admin** (`org:integrations`) whenever code mappings are
-managed, because Sentry's public code-mapping DELETE endpoint requires that scope even when the
-token already has Project Write. Add **Project Admin** (`project:admin`) only when at least one
-project uses `spec.lifecycle.onDelete: DeleteProject`.
+`project:write`; SaaS alert management additionally requires `alerts:read` and `alerts:write`.
+Add **Integrations Delete/Admin** (`org:integrations`) whenever code mappings are managed, because
+Sentry's public code-mapping DELETE endpoint requires that scope even when the token already has
+Project Write. Add **Project Admin** (`project:admin`) only when at least one project uses
+`spec.lifecycle.onDelete: DeleteProject`.
 
-The complete operator feature set therefore uses exactly `org:read`, `org:write`,
-`org:integrations`, `team:read`, `project:read`, `project:write`, and `project:admin`; this is the
-least-privilege set used by physical acceptance, not an all-admin token. If an older Internal
-Integration form has no separate **Integrations** row, Organization Admin is the only UI choice
-that exposes `org:integrations`. Do not enable Admin on Member, Event & Issue, Release, or every
-other row.
+The complete SaaS feature set uses `alerts:read`, `alerts:write`, `org:read`, `org:write`,
+`org:integrations`, `team:read`, `project:read`, `project:write`, and `project:admin`. If the
+Internal Integration form has no separate **Integrations** row, Organization Admin is the only UI
+choice that exposes `org:integrations` and unavoidably adds `org:admin`; that is the minimum the UI
+can express for the complete code-mapping lifecycle, not permission to enable every Admin choice.
+The tested self-hosted form omits the Alerts row, so its effective complete set also omits
+`alerts:read` and `alerts:write`. Do not enable Admin on Team, Member, Event & Issue, Release, or
+every other row.
 
 Use `spec.lifecycle.onDelete: Retain` for projects and `spec.onDelete: Retain` for monitors when
 remote deletion is not intended. The operator does not require member, event, or release access
@@ -288,6 +294,11 @@ controllerMonitoring:
   enabled: false
 ```
 
+For multi-region Sentry SaaS, use the organization's regional API URL, not the global
+`https://sentry.io` URL. The organization read API exposes it as `links.regionUrl`; the EU service,
+for example, reports `https://de.sentry.io`. This matters for region-local capabilities such as
+Seer dynamic detection. Self-hosted installations continue to use their own configured base URL.
+
 Create the token Secret in the release namespace without placing the token in shell history, then
 install the chart:
 
@@ -302,7 +313,7 @@ printf '%s' "$SENTRY_OPERATOR_TOKEN" | \
   kubectl -n "$OPERATOR_NAMESPACE" create secret generic sentry-api-token \
     --from-file=token=/dev/stdin \
     --dry-run=client \
-    -o yaml | kubectl apply -f -
+    -o yaml | kubectl apply --server-side --field-manager=sentry-operator-token-setup -f -
 unset SENTRY_OPERATOR_TOKEN
 
 helm upgrade --install sentry-operator ./charts/sentry-kubernetes-operator \
@@ -310,6 +321,10 @@ helm upgrade --install sentry-operator ./charts/sentry-kubernetes-operator \
   --create-namespace \
   -f values-production.yaml
 ```
+
+Use server-side apply for the token Secret. Client-side `kubectl apply` writes the complete
+base64-encoded Secret manifest into the `kubectl.kubernetes.io/last-applied-configuration`
+annotation, creating an unnecessary second copy of the credential.
 
 Verify the clean installation before applying application resources:
 

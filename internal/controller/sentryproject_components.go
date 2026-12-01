@@ -1743,6 +1743,9 @@ func safeAlertStatusMessage(status alertsruntime.Status) string {
 	if status.Err == nil {
 		return ""
 	}
+	if errors.Is(status.Err, alertsruntime.ErrModernDynamicUnavailable) {
+		return "Dynamic detection is unavailable because the Sentry deployment cannot reach a working Seer backend. Configure Seer for this self-hosted installation or replace the dynamic detection block with static or change detection; no detector mutation was attempted."
+	}
 	var apiErr *sentryapi.APIError
 	if sentryapi.AsAPIError(status.Err, &apiErr) {
 		return apiErr.Error() + ". Verify the alert fields and every referenced team, environment, and notification target."
@@ -1760,7 +1763,7 @@ func safeAlertStatusMessage(status alertsruntime.Status) string {
 		"AlertUpdateUnsupported":      "This Sentry compatibility profile cannot safely update the existing rule in place. Remove the alert key, wait for guarded deletion, then add the corrected rule.",
 		"AlertMissing":                "The protected Sentry alert no longer exists. Remove the alert key, wait for cleanup, then add it again.",
 		"AlertOwnershipLost":          "The protected alert identity no longer has the expected ownership evidence. Restore the owned object or remove the conflicting object before retrying.",
-		"DynamicDetectionUnavailable": "Dynamic detection is unavailable because this Sentry deployment does not expose the required backend capability.",
+		"DynamicDetectionUnavailable": "Dynamic detection is unavailable because the Sentry deployment cannot reach a working Seer backend. Configure Seer for this self-hosted installation or replace the dynamic detection block with static or change detection; no detector mutation was attempted.",
 		"AlertIntentConflict":         "A previous alert mutation is still Submitted with a different desired hash. The operator will supersede it only after exact ownership and remote-state verification.",
 		"AlertVerificationFailed":     "Sentry accepted the alert mutation, but read-after-write verification did not confirm the requested state. The operator will retry the same idempotent intent.",
 		"AlertAuditUnavailable":       "The alert mutation was blocked because the operator could not record its audit event. Restore the configured audit sink before retrying.",

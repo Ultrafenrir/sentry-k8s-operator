@@ -17,6 +17,7 @@ limitations under the License.
 package httphealth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -43,7 +44,7 @@ func TestWrapServesOnlyExactGET(t *testing.T) {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, httptest.NewRequest(test.method, test.target, nil))
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(context.Background(), test.method, test.target, nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status = %d, want %d", recorder.Code, test.want)
 			}

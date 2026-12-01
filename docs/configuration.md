@@ -80,7 +80,7 @@ spec:
 
 | Path | Meaning |
 | --- | --- |
-| `spec.url` | Sentry base URL. HTTPS is required unless the local-development exception is enabled. |
+| `spec.url` | Sentry base URL. For multi-region SaaS use the organization API's `links.regionUrl` (for example `https://de.sentry.io` for EU), not the global URL. HTTPS is required unless the local-development exception is enabled. |
 | `spec.organization` | Exact Sentry organization slug. |
 | `spec.credentials.tokenSecretRef` | API token key in a Secret in the operator namespace. |
 | `spec.credentials.caBundleSecretRef` | Optional PEM CA bundle key in the operator namespace. |
@@ -860,6 +860,12 @@ context.
 Common reasons:
 
 - `CredentialsRejected`: Sentry returned HTTP 401; rotate the referenced token.
+- `AlertCredentialsRejected` on `probe-dynamic-detection`: first verify that SaaS `spec.url` is the
+  organization's regional `links.regionUrl` and that the token has Alerts Read & Write. The global
+  SaaS URL cannot probe a region-local Seer backend even when organization access succeeds.
+- `DynamicDetectionUnavailable`: the selected Sentry deployment cannot reach a working Seer
+  backend. Configure Seer for that self-hosted installation or use static/change detection. The
+  capability probe runs before detector or workflow mutation.
 - `OrganizationAccessDenied`: the token authenticated but lacks access to the named organization.
 - `OrganizationNotFoundOrInaccessible`: verify the exact organization slug and token visibility.
 - `TLSCertificateRejected`, `TLSHandshakeFailed`, or `CABundleInvalid`: correct the URL/port,

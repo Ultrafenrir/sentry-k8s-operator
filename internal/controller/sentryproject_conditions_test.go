@@ -237,6 +237,14 @@ func TestComponentFailureMessagesNameTheBrokenLocalObject(t *testing.T) {
 	if message := safeAlertStatusMessage(destinationStatus); !strings.Contains(message, `"pagerDuty/Missing Service"`) || !strings.Contains(message, "spec.notificationTargets") {
 		t.Fatalf("alert destination message = %q", message)
 	}
+
+	dynamicStatus := alertsruntime.Status{State: alertsruntime.StateError, Reason: "DynamicDetectionUnavailable", Err: errors.Join(
+		alertsruntime.ErrModernDynamicUnavailable,
+		&sentryapi.APIError{Kind: sentryapi.ErrorServer, StatusCode: http.StatusBadGateway, Operation: "probe-dynamic-detection"},
+	)}
+	if message := safeAlertStatusMessage(dynamicStatus); !strings.Contains(message, "working Seer backend") || !strings.Contains(message, "static or change detection") || !strings.Contains(message, "no detector mutation") {
+		t.Fatalf("dynamic detection message = %q", message)
+	}
 }
 
 func TestProjectAccessFailureNamesTheTeam(t *testing.T) {

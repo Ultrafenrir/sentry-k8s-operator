@@ -34,8 +34,13 @@ var testMarker = binding.Marker{Origin: "managed", Owner: "team-a", ManagedBy: "
 func TestDynamicBackendFailureHasStableReason(t *testing.T) {
 	t.Parallel()
 
-	if got := reasonFor(errors.Join(ErrModernDynamicUnavailable, errors.New("seer unavailable"))); got != "DynamicDetectionUnavailable" {
-		t.Fatalf("reasonFor() = %q", got)
+	for _, err := range []error{
+		errors.Join(ErrModernDynamicUnavailable, errors.New("seer unavailable")),
+		errors.Join(ErrModernDynamicUnavailable, &sentryapi.APIError{Kind: sentryapi.ErrorServer, StatusCode: 502, Operation: "probe-dynamic-detection"}),
+	} {
+		if got := reasonFor(err); got != "DynamicDetectionUnavailable" {
+			t.Fatalf("reasonFor() = %q", got)
+		}
 	}
 }
 

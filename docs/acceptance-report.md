@@ -164,8 +164,9 @@ The following are deliberately not represented as fully controlled end-to-end ou
 - Uptime is unsupported by the `24.7.1` profile and is rejected before mutation.
 - Dynamic detection requires a working Seer deployment. Sentry's official self-hosted distribution
   does not include Seer, so this is not part of the positive self-hosted 26.10.1 claim. The local
-  stand proved the exact
-  `DynamicDetectionUnavailable` failure and zero remote mutation, not a successful Seer alert. A
+  stand proved that its HTTP 502 Seer probe is classified as the exact
+  `DynamicDetectionUnavailable` failure with remediation and zero detector/workflow mutation, not
+  as a generic server error or a successful Seer alert. A
   second acceptance run returned a contract-compatible response from only the public Seer model
   capability endpoint while leaving the real Seer backend absent. Sentry then returned HTTP 500
   after creating a partial detector with `detectionType: dynamic` but no condition group. The

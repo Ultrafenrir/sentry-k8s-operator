@@ -732,6 +732,15 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 			return Result{}, &Error{Reason: ReasonOwnershipLost}
 		}
 	}
+	// An existing active managed binding is authoritative for its canonical
+	// installation. Validate that protected context before acquiring a claim.
+	// Otherwise changing a connection URL can create an orphan claim under the
+	// new installation and then fail the later binding check, blocking a clean
+	// delete/recreate lifecycle with a claim owned by the old resource UID.
+	if bindingRecord.Binding.Origin == binding.OriginManaged && bindingRecord.Binding.AccessMode == binding.AccessManage &&
+		!matchesStaticManagedContext(bindingRecord.Binding, input, installation, slug, decision.Owner, marker) {
+		return Result{}, &Error{Reason: ReasonOwnershipLost}
+	}
 	claimRecord, claimCreated, err := e.Bindings.AcquireClaim(ctx, claim)
 	if errors.Is(err, binding.ErrOwnershipConflict) {
 		return Result{}, &Error{Reason: ReasonOwnershipConflict}
