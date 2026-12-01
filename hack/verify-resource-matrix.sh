@@ -382,4 +382,9 @@ if kube -n "${APP_NAMESPACE}" get sentryprojects,sentrycronmonitors,sentryuptime
 fi
 
 SUCCESS=true
+jq -nc \
+	--arg sentryCompatibility "${SENTRY_COMPATIBILITY}" \
+	--arg cluster "${CLUSTER_NAME}" \
+	--arg project "${PROJECT}" \
+	'{result:"passed",sentryCompatibility:$sentryCompatibility,cluster:$cluster,project:$project,crds:5,checks:{failureRecovery:true,updateDisable:true,retainRecreate:true,restart:true,guardedDelete:true,publicAPICleanup:true,secretValuesEmitted:false}}'
 echo "Resource matrix passed for Sentry ${SENTRY_COMPATIBILITY}: failure, recovery, update, disable, Retain/recreate, restart, and Delete."

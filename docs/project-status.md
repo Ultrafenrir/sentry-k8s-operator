@@ -81,3 +81,14 @@ plus controller envtest coverage against a local Kubernetes API server.
 The automated upgrade lane preserves a previous-release project and protected binding through the
 documented breaking alpha object migration, chart/CRD upgrade, a current-controller restart, and
 guarded deletion. Binary rollback across the schema break is intentionally unsupported.
+
+The automated resource-matrix lane creates a fresh kind cluster for either exact Sentry profile and
+exercises actionable invalid states, correction on the same object, update/disable, restart,
+`Retain`/recreate, guarded deletion, public API counts, and cleanup for all five CRDs. It emits a
+redacted JSON result and is the reproducible counterpart to the wider manual alert and project-field
+coverage recorded in the acceptance report.
+
+Uptime defaults `spec.environment` to `production`. This is required for reliable update and
+disable behavior because Sentry 26.10.1 accepts a monitor without an environment but later fails its
+own update path while resolving that missing environment. API failures expose a safe operation,
+failure kind, and HTTP code in status without copying response bodies.

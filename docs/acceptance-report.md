@@ -1,7 +1,7 @@
 # Acceptance evidence report
 
-This report records the acceptance evidence for the source at commit `8e2b698` and the public
-`v1alpha1` API on 2026-11-30. It complements the reproducible
+This report records the acceptance evidence through commit `8056d19` and the public `v1alpha1`
+API on 2026-12-01. It complements the reproducible
 [acceptance runbook](acceptance-runbook.md); it is not a promise that an unlisted Sentry or
 Kubernetes version behaves identically.
 
@@ -18,16 +18,18 @@ operation required all applicable evidence below:
 5. update, invalid input, correction, drift, deletion, and retention behavior were exercised where
    the resource supports those operations.
 
-Expected validation and Sentry 4xx failures must be concise status transitions, not stack traces.
-Unexpected transport, decode, protected-state, or Sentry 5xx failures remain errors.
+Expected validation failures and classified Sentry HTTP responses must be concise status
+transitions, not stack traces. Status includes the safe operation, failure kind, and HTTP code when
+available; raw response bodies remain excluded. Transport, decode, and protected-state failures
+remain errors.
 
 ## Tested targets
 
 | Target | Evidence |
 | --- | --- |
 | Sentry SaaS | Live isolated organization on 2026-11-19: project lifecycle, issue workflow, Client Key and DSN, Cron, Uptime, adoption, policy cleanup, and guarded deletion. SaaS is API-compatible where those public endpoints match a pinned profile; it is not a third compatibility profile. |
-| Sentry 26.10.1 | Live feature-complete self-hosted stand: all five CRDs, every managed project component, all supported modern alert variants, Application Metrics, Cron, Uptime, integration catalogs, restarts, retention, and cleanup. |
-| Sentry 24.7.1 | Live self-hosted stand: project lifecycle and settings, legacy-compatible issue and metric alerts, Client Keys and DSN, access, ownership, symbol sources, code mappings, Cron, adoption, retention, restart recovery, and cleanup. Uptime was rejected before mutation. |
+| Sentry 26.10.1 | Fresh official feature-complete self-hosted stand and fresh kind cluster: all five CRDs, every managed project component, all supported modern alert variants, Application Metrics, Cron, Uptime, integration catalogs, restarts, retention, and cleanup. |
+| Sentry 24.7.1 | Fresh official self-hosted stand and fresh kind cluster: project lifecycle and settings, legacy-compatible issue and metric alerts, Client Keys and DSN, access, ownership, symbol sources, code mappings, Cron, adoption, retention, restart recovery, and cleanup. Uptime was rejected before mutation. |
 | Kubernetes | Fresh kind chart lifecycle plus controller envtest against Kubernetes 1.35 and 1.36. Older install-time rendering remains best-effort as described in [project status](project-status.md). |
 
 The compatibility values are exactly `24.7.1` and `26.10.1`. They are not prefixes or inferred
@@ -52,6 +54,12 @@ The chart upgrade lane also preserved exactly one real project and protected bin
 migrating the previous alpha schema, upgrading the CRDs and controller, restarting, and finally
 performing guarded remote deletion. Binary rollback across that documented alpha schema break is
 not supported.
+
+`make verify-resource-matrix` then ran independently against both exact compatibility targets. Each
+run created a new kind cluster, installed the chart from zero, exercised failure and same-object
+recovery for every public CRD, verified remote project counts through Sentry's public API, restarted
+the controller, completed `Retain`/recreate and guarded deletion, removed the remote project, and
+emitted a redacted JSON result containing no Secret value or protected remote identity.
 
 ## Resource acceptance matrix
 
@@ -89,6 +97,15 @@ After the final controller build, the retained 26.10.1 acceptance objects report
 
 Three successive controller restarts preserved the accepted remote counts: 23 managed workflows,
 15 metric detectors, 34 ready alert statuses, and no duplicate or orphaned managed object.
+
+The final fresh 26.10.1 matrix exposed a server-side update defect when an Uptime Monitor was
+created without an environment: Sentry accepted create and then returned HTTP 500 on disable while
+looking up a nonexistent environment. The CRD now defaults `spec.environment` to `production`, and
+the controller also normalizes older objects before every create/update. A rebuilt image then passed
+create, disable, re-enable, `Retain`/recreate, and `Delete` against the live API. The accompanying
+status-contract test proves that a returned HTTP 500 produces `SentryUnavailable` with
+`update-uptime-monitor`, `ServerError`, and `HTTP 500` in status without copying a response body or
+emitting a stack trace.
 
 ## Ambiguous create and definitive failure
 
@@ -148,14 +165,23 @@ The release gate is:
 make test
 make lint
 make verify-helm-lifecycle
+make verify-resource-matrix
 make verify-english
 git diff --check
 ```
 
-`make test` includes unit and envtest controller coverage. `make lint` includes Go lint, generated
+Run the Helm lifecycle and resource matrix commands once for each exact compatibility target using
+the environment overrides documented in the development runbook. `make test` includes unit and
+envtest controller coverage. `make lint` includes Go lint, generated
 artifact checks, Helm lint, and chart rendering. Documentation examples are additionally parsed
 through the public Go types, cross-field/profile validation, generated-CRD server-side dry-run,
 and local Markdown target/anchor checks.
+
+The final context audit found no request-path replacement with a new background context. Alert
+payload helpers that existed only for tests were moved out of production files. Static analysis
+includes `containedctx`, `contextcheck`, and `noctx`; the only production root contexts are bounded
+post-shutdown cleanup and controller startup field-index registration, where no request context is
+available.
 
 ## Explicit external boundaries
 
