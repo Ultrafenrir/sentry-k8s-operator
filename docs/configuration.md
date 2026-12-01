@@ -721,7 +721,9 @@ spec:
 
 Allowed intervals are 60, 300, 600, 1200, 1800, and 3600 seconds. Assertions are combined with
 AND and support `statusCode`, `responseHeader`, and a bounded `jsonPath`, using `equals`,
-`notEquals`, `lessThan`, or `greaterThan`.
+`notEquals`, `lessThan`, or `greaterThan`. `environment` defaults to `production`; the controller
+always sends that explicit value because Sentry 26.10.1 cannot update a monitor that was created
+without an environment.
 
 Request header values and a body are never placed in the CR:
 
@@ -888,6 +890,9 @@ Common reasons:
   Uptime API returned HTTP 404. The message names the connection and API operation; verify the URL
   and set `spec.compatibility.alerts` to the actual Sentry profile. Uptime remains unavailable on
   `24.7.1`.
+- `SentryUnavailable`: status names the safe API operation, classified failure kind, and HTTP code
+  when Sentry returned one; verify Sentry health and the selected compatibility profile before
+  retrying. Response bodies and credentials are never copied into status.
 - `AlertDestinationUnavailable`, `CodeMappingRepositoryUnavailable`, or a missing-team reason:
   status names the readable local reference; correct the connection catalog, team, or action.
 - `AuthorizationChanged`, `OwnershipConflict`, or `ExternalObjectReplaced`: protected ownership no

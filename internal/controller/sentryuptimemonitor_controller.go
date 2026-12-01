@@ -105,7 +105,11 @@ func (r *SentryUptimeMonitorReconciler) Reconcile(ctx context.Context, req ctrl.
 		return r.report(ctx, resource, false, monitorReason(err), fmt.Sprintf("SentryProject %q: %s", resource.Spec.ProjectRef, monitorProjectFailureMessage(err)), "")
 	}
 	if project.Connection.Spec.Compatibility == nil || project.Connection.Spec.Compatibility.Alerts != sentryv1alpha1.AlertCompatibilitySentry26 {
-		return r.report(ctx, resource, false, "SpecIncompatible", "Uptime Monitors require the 26.10.1 compatibility profile.", "")
+		selected := "not configured"
+		if project.Connection.Spec.Compatibility != nil {
+			selected = string(project.Connection.Spec.Compatibility.Alerts)
+		}
+		return r.report(ctx, resource, false, "SpecIncompatible", uptimeCompatibilityFailureMessage(project.Connection.Name, selected), "")
 	}
 	if err := r.ensureOwner(ctx, resource, project.Project); err != nil {
 		return ctrl.Result{}, err
@@ -197,10 +201,8 @@ func (r *SentryUptimeMonitorReconciler) uptimeRequest(ctx context.Context, adapt
 	if request.DowntimeThreshold == 0 {
 		request.DowntimeThreshold = 3
 	}
-	if resource.Spec.Environment != "" {
-		value := resource.Spec.Environment
-		request.Environment = &value
-	}
+	environment := normalizedUptimeEnvironment(resource.Spec.Environment)
+	request.Environment = &environment
 	if resource.Spec.OwnerTeam != "" {
 		id, found, err := adapter.ResolveTeam(ctx, project.Binding.Binding.Organization, resource.Spec.OwnerTeam)
 		if err != nil {
@@ -239,6 +241,17 @@ func (r *SentryUptimeMonitorReconciler) uptimeRequest(ctx context.Context, adapt
 	}
 	request.Assertion = serializeAssertions(resource.Spec.Assertions)
 	return request, nil
+}
+
+func normalizedUptimeEnvironment(environment string) string {
+	if environment == "" {
+		return "production"
+	}
+	return environment
+}
+
+func uptimeCompatibilityFailureMessage(connection, selected string) string {
+	return fmt.Sprintf("Uptime Monitors require SentryConnection.spec.compatibility.alerts %q, but SentryConnection %q selects %q. Set that field to the actual Sentry server profile or move this object to a project on a compatible connection; no Sentry mutation was attempted.", sentryv1alpha1.AlertCompatibilitySentry26, connection, selected)
 }
 
 func serializeAssertions(assertions []sentryv1alpha1.UptimeAssertion) any {

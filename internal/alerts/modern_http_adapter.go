@@ -653,11 +653,6 @@ func (a *ModernHTTPAdapter) workflowPayload(ctx context.Context, organization, n
 	}, nil
 }
 
-func detectorPayload(name, workflowID string, desired Desired) modernDetectorPayload {
-	payload, _ := (&ModernHTTPAdapter{}).detectorPayloadContext(context.Background(), "", name, workflowID, desired)
-	return payload
-}
-
 func (a *ModernHTTPAdapter) detectorPayloadContext(ctx context.Context, organization, name, workflowID string, desired Desired) (modernDetectorPayload, error) {
 	dataset, aggregate, query, eventTypes, err := modernMetricSource(desired)
 	if err != nil {

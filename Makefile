@@ -22,7 +22,7 @@ export GOTOOLCHAIN
 export GOCACHE
 export GOLANGCI_LINT_CACHE
 
-.PHONY: help generate manifests fmt vet lint lint-go test build docker-build docker-push helm-lint verify-english verify-upgrade verify-helm-lifecycle sentry-metrics-fixture clean verify-sentry-compose sentry-up sentry-bootstrap sentry-smoke sentry-status sentry-logs sentry-down
+.PHONY: help generate manifests fmt vet lint lint-go test build docker-build docker-push helm-lint verify-english verify-upgrade verify-helm-lifecycle verify-resource-matrix sentry-metrics-fixture clean verify-sentry-compose sentry-up sentry-bootstrap sentry-smoke sentry-status sentry-logs sentry-down
 
 help: ## Show the available targets.
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\n"} /^[a-zA-Z_0-9-]+:.*?##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -84,6 +84,9 @@ verify-upgrade: ## Verify the documented alpha API migration, restart, and delet
 
 verify-helm-lifecycle: ## Verify fresh CRD install, connection, uninstall, and reinstall in an isolated cluster.
 	sh hack/verify-helm-lifecycle.sh
+
+verify-resource-matrix: ## Verify failure, recovery, restart, Retain, and Delete for every public CRD.
+	sh hack/verify-resource-matrix.sh
 
 sentry-metrics-fixture: ## Ingest and verify three deterministic Application Metrics in local Sentry 26.
 	sh hack/ingest-application-metrics.sh

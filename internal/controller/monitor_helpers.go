@@ -253,23 +253,31 @@ func monitorOperationFailureMessage(err error, subject string) string {
 	}
 	var apiErr *sentryapi.APIError
 	if sentryapi.AsAPIError(err, &apiErr) {
+		failure := fmt.Sprintf("%s Sentry API operation %q failed as %s", subject, apiErr.Operation, apiErr.Kind)
+		if apiErr.StatusCode != 0 {
+			failure += fmt.Sprintf(" (HTTP %d)", apiErr.StatusCode)
+		}
 		switch apiErr.Kind {
 		case sentryapi.ErrorUnauthorized:
-			return subject + " was rejected with HTTP 401. Verify the Sentry token and required scopes on the referenced connection."
+			return failure + ". Verify the Sentry token and required scopes on the referenced connection."
 		case sentryapi.ErrorPermissionDenied:
-			return subject + " was rejected with HTTP 403. Verify Project Read & Write and Team Read permissions."
+			return failure + ". Verify Project Read & Write and Team Read permissions."
 		case sentryapi.ErrorNotFound:
-			return subject + " or one of its referenced Sentry objects was not found. Verify the project, team, and protected remote identity."
+			return failure + ". Verify the project, team, and protected remote identity."
 		case sentryapi.ErrorInvalid:
-			return subject + " was rejected by Sentry as invalid. Inspect the operator error log for the operation and HTTP status."
+			return failure + ". Correct the referenced value or unsupported operation before retrying."
 		case sentryapi.ErrorConflict:
-			return subject + " conflicts with an existing Sentry object. Verify its protected identity and readable name."
+			return failure + ". Verify its protected identity and readable name."
 		case sentryapi.ErrorRateLimited:
-			return subject + " was rate limited by Sentry. Retry after the server-provided delay."
+			return failure + ". Retry after the server-provided delay."
+		case sentryapi.ErrorServer:
+			return failure + ". Retry after verifying Sentry health and that this operation is supported by the selected compatibility profile."
 		case sentryapi.ErrorTimeout:
-			return subject + " request to Sentry timed out. Verify Sentry health and network latency."
+			return failure + ". Verify Sentry health and network latency."
 		case sentryapi.ErrorTransport:
-			return subject + " could not reach Sentry. Verify DNS, routing, TLS, and the connection URL."
+			return failure + ". Verify DNS, routing, TLS, and the connection URL."
+		case sentryapi.ErrorDecode:
+			return failure + ". Verify the selected compatibility profile and Sentry API response contract."
 		}
 	}
 	return subject + " could not be verified after the requested operation. Inspect the operator error log for the exact operation and correct the referenced value before retrying."
@@ -299,7 +307,7 @@ func monitorFailureIsActionable(err error) bool {
 	}
 	switch apiErr.Kind {
 	case sentryapi.ErrorUnauthorized, sentryapi.ErrorPermissionDenied, sentryapi.ErrorNotFound,
-		sentryapi.ErrorInvalid, sentryapi.ErrorConflict, sentryapi.ErrorRateLimited:
+		sentryapi.ErrorInvalid, sentryapi.ErrorConflict, sentryapi.ErrorRateLimited, sentryapi.ErrorServer:
 		return true
 	default:
 		return false

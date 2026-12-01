@@ -343,10 +343,6 @@ func (a *LegacyHTTPAdapter) validate(adapter, projectSlug, key string, desired D
 	return nil
 }
 
-func (a *LegacyHTTPAdapter) payload(adapter, projectSlug, name string, desired Desired) (any, error) {
-	return a.payloadContext(context.Background(), adapter, "", projectSlug, name, desired)
-}
-
 func (a *LegacyHTTPAdapter) payloadContext(ctx context.Context, adapter, organization, projectSlug, name string, desired Desired) (any, error) {
 	if desired.Issue != nil || desired.Metric != nil || len(desired.Actions) != 0 {
 		return a.typedLegacyPayload(ctx, adapter, organization, projectSlug, name, desired)

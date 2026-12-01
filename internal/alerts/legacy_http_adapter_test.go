@@ -29,6 +29,10 @@ import (
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
+func (a *LegacyHTTPAdapter) payload(adapter, projectSlug, name string, desired Desired) (any, error) {
+	return a.payloadContext(context.Background(), adapter, "", projectSlug, name, desired)
+}
+
 func TestLegacyHTTPAdapterIssueLifecycleAndLostResponseRecovery(t *testing.T) {
 	t.Parallel()
 

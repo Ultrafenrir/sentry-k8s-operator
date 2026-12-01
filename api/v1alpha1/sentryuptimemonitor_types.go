@@ -88,6 +88,9 @@ type SentryUptimeMonitorSpec struct {
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
 	RecoveryThreshold int32 `json:"recoveryThreshold,omitempty"`
+	// Environment selects where Uptime issues are created. It defaults to production because
+	// Sentry 26.10.1 cannot update a monitor created without an environment.
+	// +kubebuilder:default=production
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Environment string `json:"environment,omitempty"`

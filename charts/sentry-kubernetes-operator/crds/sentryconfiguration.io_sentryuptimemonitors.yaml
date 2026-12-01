@@ -111,6 +111,10 @@ spec:
                 default: true
                 type: boolean
               environment:
+                default: production
+                description: |-
+                  Environment selects where Uptime issues are created. It defaults to production because
+                  Sentry 26.10.1 cannot update a monitor created without an environment.
                 maxLength: 64
                 type: string
               failureThreshold:

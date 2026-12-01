@@ -77,6 +77,13 @@ Set `SKIP_IMAGE_BUILD=true` only after tagging an already verified current-sourc
 The upgrade verifier accepts the same setting when both
 `sentry-kubernetes-operator:upgrade-previous` and
 `sentry-kubernetes-operator:upgrade-current` already contain the exact revisions under test.
+Run `make verify-resource-matrix` against each supported compatibility target after the chart
+lifecycle check. It creates a separate kind cluster and verifies actionable connection, policy,
+project, Cron, and Uptime failures; correction; update and disable; controller restart;
+Retain/recreate; guarded deletion; public Sentry project counts; and final cleanup. Override
+`SENTRY_URL`, `SENTRY_HOST_URL`, `SENTRY_ORGANIZATION`, `SENTRY_TEAM`, `SENTRY_COMPATIBILITY`, and
+`TOKEN_FILE` together. A 24.7.1 run requires Uptime to fail before mutation with
+`SpecIncompatible`; a 26.10.1 run exercises the complete Uptime lifecycle.
 
 The selected core-service list is version-specific. Sentry 24.7.1 does not define the
 `pgbouncer` or `seaweedfs` Compose services that are part of the 26.10.1 core profile.

@@ -32,6 +32,14 @@ import (
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
+func detectorPayload(name, workflowID string, desired Desired) modernDetectorPayload {
+	payload, err := (&ModernHTTPAdapter{}).detectorPayloadContext(context.Background(), "", name, workflowID, desired)
+	if err != nil {
+		panic(err)
+	}
+	return payload
+}
+
 func TestModernHTTPAdapterFullMetricIssueLifecycle(t *testing.T) {
 	t.Parallel()
 
