@@ -35,6 +35,7 @@ import (
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitor"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/validation"
 )
@@ -60,6 +61,7 @@ type SentryCronMonitorReconciler struct {
 	Recorder        events.EventRecorder
 	Audit           audit.Sink
 	Metrics         *Metrics
+	PlatformPolicy  *policy.Evaluator
 }
 
 // +kubebuilder:rbac:groups=sentryconfiguration.io,resources=sentrycronmonitors,verbs=get;list;watch;patch
@@ -80,7 +82,23 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	resourceFound = true
 	readyBefore = copyCondition(meta.FindStatusCondition(resource.Status.Conditions, "Ready"))
+	if r.PlatformPolicy == nil {
+		return ctrl.Result{}, fmt.Errorf("platform authorization is not configured")
+	}
 	if !resource.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(resource, sentryCronMonitorFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		if resource.Spec.OnDelete != sentryv1alpha1.MonitorRetain {
+			if _, err := r.MonitorBindings.Get(ctx, string(resource.UID)); errors.Is(err, monitorstate.ErrNotFound) {
+				return r.reconcileDelete(ctx, resource)
+			} else if err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := authorizeMonitorDeletion(ctx, r.Client, r.ProjectBindings, r.PlatformPolicy, resource.Namespace, resource.Spec.ProjectRef, resource.Spec.OwnerTeam); err != nil {
+				return r.report(ctx, resource, false, "AuthorizationDenied", "Monitor deletion is blocked because the parent project team or connection is not authorized by the current platform policy; no Sentry API operation was attempted.", "")
+			}
+		}
 		return r.reconcileDelete(ctx, resource)
 	}
 	if err := validation.CronMonitor(resource.Spec); err != nil {
@@ -100,6 +118,13 @@ func (r *SentryCronMonitorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 		return r.report(ctx, resource, false, monitorReason(err), fmt.Sprintf("SentryProject %q: %s", resource.Spec.ProjectRef, monitorProjectFailureMessage(err)), "")
+	}
+	projectTeam, err := protectedProjectTeam(project.Project, project.Binding)
+	if err != nil {
+		return r.report(ctx, resource, false, "AuthorizationDenied", "The protected parent project team is unavailable; no Sentry API operation was attempted.", "")
+	}
+	if err := r.PlatformPolicy.AuthorizeMonitor(resource.Namespace, project.Connection.Name, projectTeam, resource.Spec.OwnerTeam); err != nil {
+		return r.report(ctx, resource, false, "AuthorizationDenied", err.Error()+"; no Sentry API operation was attempted.", "")
 	}
 	if err := r.ensureOwner(ctx, resource, project.Project); err != nil {
 		return ctrl.Result{}, err

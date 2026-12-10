@@ -34,5 +34,27 @@ sentryConnection:
               - name: checkout
                 sentryName: company/checkout
 
+authorization:
+  allowedTeams: [payments]
+  allowProjectAdoption: false
+  credentials:
+    - secretName: sentry-project-inputs
+      key: security-token
+      purposes: [ProjectSecurityToken]
+      destinations: [https://sentry-26.example.com]
+    - secretName: sentry-project-inputs
+      key: symbols-password
+      purposes: [HTTPSymbolPassword]
+      destinations: [https://symbols.example.com/]
+    - secretName: sentry-uptime-inputs
+      key: probe-header
+      purposes: [UptimeHeader]
+      destinations: [https://checkout.example.com/health]
+    - secretName: sentry-uptime-inputs
+      key: request-body
+      purposes: [UptimeBody]
+      destinations: [https://checkout.example.com/health]
+  namespaceGrants: {}
+
 controllerMonitoring:
   enabled: false

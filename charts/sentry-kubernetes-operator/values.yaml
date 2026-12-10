@@ -28,6 +28,15 @@ sentryConnection:
     projectManagement:
       unmanagedProjects: Reject
 
+# Platform-owned authorization applied before Secret reads and Sentry API calls. allowedTeams is
+# the convenient default for namespaces without an explicit override. A namespaceGrants entry
+# replaces this default grant for that namespace.
+authorization:
+  allowedTeams: []
+  allowProjectAdoption: false
+  credentials: []
+  namespaceGrants: {}
+
 controllerMonitoring:
   # Requires Prometheus Operator CRDs. Metrics are served over plain HTTP.
   enabled: false

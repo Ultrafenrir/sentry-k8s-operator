@@ -35,6 +35,7 @@ spec:
             - --health-probe-bind-address=:8081
             - --state-namespace={{ .Release.Namespace }}
             - --managed-by={{ include "sentry-kubernetes-operator.fullname" . }}
+            - {{ include "sentry-kubernetes-operator.authorizationArg" . | quote }}
           env:
             - name: POD_NAMESPACE
               valueFrom:

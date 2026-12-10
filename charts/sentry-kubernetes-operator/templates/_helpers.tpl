@@ -21,3 +21,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/name: sentry-kubernetes-operator
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{- define "sentry-kubernetes-operator.authorizationArg" -}}
+{{- $connectionName := default (include "sentry-kubernetes-operator.fullname" .) .Values.sentryConnection.name -}}
+{{- $binding := dict "name" $connectionName "origin" .Values.sentryConnection.spec.url "tokenSecretRef" .Values.sentryConnection.spec.credentials.tokenSecretRef -}}
+{{- $defaultGrant := dict "allowedTeams" .Values.authorization.allowedTeams "allowProjectAdoption" .Values.authorization.allowProjectAdoption "credentials" .Values.authorization.credentials -}}
+{{- $config := dict "connection" $binding "defaultGrant" $defaultGrant "namespaceGrants" .Values.authorization.namespaceGrants -}}
+{{- printf "--authorization-config=%s" ($config | toJson) -}}
+{{- end -}}

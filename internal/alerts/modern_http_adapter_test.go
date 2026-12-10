@@ -148,6 +148,73 @@ func TestDetectorMatchIgnoresSentryEventTypeOrder(t *testing.T) {
 	}
 }
 
+func TestSharedIssueWorkflowDeletionRequiresExclusiveDetectorLink(t *testing.T) {
+	t.Parallel()
+	if !workflowExclusiveToDetector(modernWorkflowResponse{DetectorIDs: []string{"issue-stream"}}, "issue-stream") {
+		t.Fatal("exclusive workflow was rejected")
+	}
+	if workflowExclusiveToDetector(modernWorkflowResponse{DetectorIDs: []string{"issue-stream", "other-project"}}, "issue-stream") {
+		t.Fatal("shared workflow was accepted for deletion")
+	}
+}
+
+func TestWorkflowCleanupPreservesCrossProjectDetectorLink(t *testing.T) {
+	t.Parallel()
+	deleted := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/api/0/organizations/company/workflows/101/":
+			writeJSON(w, modernWorkflowResponse{ID: "101", DetectorIDs: []string{"999"}})
+		case request.Method == http.MethodGet && request.URL.Path == "/api/0/organizations/company/detectors/":
+			writeJSON(w, []modernDetectorResponse{{ID: "999", ProjectID: "other-project", WorkflowIDs: []string{"101"}}})
+		case request.Method == http.MethodDelete && request.URL.Path == "/api/0/organizations/company/workflows/101/":
+			deleted = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	adapter := &ModernHTTPAdapter{Client: modernTestClient(t, server)}
+	if err := adapter.deleteWorkflowIfUnlinked(context.Background(), "company", "101"); err != nil {
+		t.Fatal(err)
+	}
+	if deleted {
+		t.Fatal("cross-project linked workflow was deleted")
+	}
+}
+
+func TestSupersededIssueCleanupPreservesMultiDetectorWorkflow(t *testing.T) {
+	t.Parallel()
+	marker := binding.Marker{Origin: "managed", Owner: "payments", ManagedBy: "sko"}
+	oldName, err := formatModernName("checkout", "errors", strings.Repeat("a", 64), marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/api/0/organizations/company/detectors/":
+			writeJSON(w, []modernDetectorResponse{})
+		case request.Method == http.MethodGet && request.URL.Path == "/api/0/organizations/company/workflows/":
+			writeJSON(w, []modernWorkflowResponse{{ID: "101", Name: oldName, DetectorIDs: []string{"202", "999"}}})
+		case request.Method == http.MethodDelete:
+			deleted = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	adapter := &ModernHTTPAdapter{Client: modernTestClient(t, server)}
+	if err := adapter.cleanupSuperseded(context.Background(), "company", "checkout", "errors", marker, "current-detector", "current-workflow", true); err != nil {
+		t.Fatal(err)
+	}
+	if deleted {
+		t.Fatal("multi-detector superseded issue workflow was deleted")
+	}
+}
+
 func TestModernHTTPAdapterRendersUserCountAggregate(t *testing.T) {
 	t.Parallel()
 	adapter := &ModernHTTPAdapter{Client: &sentryapi.Client{}, Destinations: map[string]binding.DestinationBinding{

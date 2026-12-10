@@ -290,6 +290,14 @@ sentryConnection:
     projectManagement:
       unmanagedProjects: Reject
 
+authorization:
+  # Default allowlist for namespaces without an explicit override.
+  allowedTeams: [payments]
+  allowProjectAdoption: false
+  credentials: []
+  # An entry replaces the default grant for that namespace.
+  namespaceGrants: {}
+
 controllerMonitoring:
   enabled: false
 ```
@@ -359,9 +367,19 @@ operator-created `sentryconfiguration.io/dsn-output=true` label. An unlabelled o
 preserved. Existing Secret get/update/delete access is restricted to the exact `sentry-dsn` name.
 Kubernetes cannot constrain Secret `create` authorization by `resourceNames`, so the ClusterRole
 contains a create-only Secret rule; controller code fixes the created name to `sentry-dsn`. The
-operator has no Secret list/watch permission and cannot delete a differently named Secret.
+operator has no application-namespace Secret list/watch permission and cannot delete a differently
+named Secret. Connection credentials are read directly only after the connection binding is
+authorized and are polled for rotation; they are never loaded into a shared Secret informer cache.
 Optional project inputs and Uptime request values use the separately pre-created, read-only
-`sentry-project-inputs` and `sentry-uptime-inputs` Secrets.
+`sentry-project-inputs` and `sentry-uptime-inputs` Secrets. Reading a key also requires an exact
+platform-owned `authorization.credentials` grant for its purpose and destination.
+
+The chart binds the generated connection name, Sentry origin, and token Secret/key into the
+controller's immutable authorization policy. `authorization.allowedTeams` is a convenient default
+for all namespaces. A matching `authorization.namespaceGrants.<namespace>` entry replaces that
+default with a stricter namespace-specific team, credential, and adoption grant. With neither a
+usable default nor an override, namespaced reconciliation fails closed with
+`Ready=False/AuthorizationDenied` before any Sentry request.
 
 Protected controller Secrets are bounded recovery state, not an audit history. Successful alert
 operations are removed after the project binding is durable; leader-only startup maintenance
@@ -376,6 +394,12 @@ mutate, `Standby` observes without taking ownership, and a monotonically increas
 fences stale writers. `spec.projectManagement.unmanagedProjects` independently controls what an
 active installation does when the requested slug already exists without recognized ownership:
 `Reject`, `Standby`, or guarded `Adopt`.
+
+`Adopt` additionally requires `authorization.allowProjectAdoption: true` in the effective grant.
+Before writing ownership evidence, the operator reads the existing project's remote identity and
+attached teams, requires the requested primary team to be attached, and rejects any attached team
+outside the effective allowlist. The same checks run for direct adoption, promotion from an
+external Standby binding, and every pre-mutation recovery attempt.
 
 A managed project on a Standby connection reports `accessMode: ReadOnly` and
 `Ready=False/ConnectionStandby`; applicable component conditions report `Unknown/ReadOnly` instead

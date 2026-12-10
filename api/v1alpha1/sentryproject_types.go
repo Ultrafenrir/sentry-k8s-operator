@@ -1118,8 +1118,8 @@ type SentryProjectSpec struct {
 	// +optional
 	SymbolSources *map[string]CustomSymbolSourceSpec `json:"symbolSources,omitempty"`
 
-	// GrantAccess manages additional team access for a managed project. Kubernetes RBAC on the
-	// namespaced SentryProject is the authorization boundary for selecting team slugs.
+	// GrantAccess manages additional team access for a managed project. Every selected team must
+	// also be allowed by the platform authorization grant effective for this namespace.
 	// +optional
 	GrantAccess *ProjectGrantAccess `json:"grantAccess,omitempty"`
 

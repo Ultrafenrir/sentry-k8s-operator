@@ -28,11 +28,63 @@ cluster-scoped or namespaced kind.
 - API tokens, secret keys, private DSNs, and protected Sentry identities never belong in a CR or
   status field.
 
+## Platform authorization
+
+Helm values provide the authorization boundary used before Secret reads and Sentry API calls. The
+chart derives the only allowed connection name, origin, and token Secret/key from
+`sentryConnection`. Application resources cannot select another connection even if a second
+`SentryConnection` object exists.
+
+```yaml
+authorization:
+  # Default grant for namespaces without an explicit override.
+  allowedTeams: [payments, payments-platform]
+  allowProjectAdoption: false
+  credentials:
+    - secretName: sentry-uptime-inputs
+      key: probe-header
+      purposes: [UptimeHeader]
+      destinations: [https://checkout.example.com/health]
+  namespaceGrants:
+    billing:
+      # Replaces, rather than extends, the default grant.
+      allowedTeams: [billing]
+      allowProjectAdoption: false
+      credentials: []
+```
+
+The effective grant is the exact namespace entry when present; otherwise it is the default grant.
+If neither authorizes the operation, reconciliation reports `AuthorizationDenied` without a
+remote mutation. Team checks cover the project primary team, `grantAccess`, issue ownership,
+alert owner teams, team email actions (including reusable policies), and monitor owner teams.
+
+Credential grants match all four fields exactly. Supported purposes are
+`ProjectSecurityToken`, `HTTPSymbolPassword`, `S3SymbolAccessKey`, `S3SymbolSecretKey`,
+`GCSSymbolPrivateKey`, `UptimeHeader`, and `UptimeBody`. HTTPS and Uptime destinations are the
+declared URL; S3 and GCS destinations use `s3://bucket/prefix` and `gcs://bucket/prefix`;
+`ProjectSecurityToken` uses the configured Sentry origin. This preserves credential-backed
+features while preventing a CR from selecting another key, purpose, or destination. Cloud object
+prefixes are opaque and matched byte-for-byte; `a/../b`, `a//b`, and `b` are distinct destinations.
+
+The current grant is rechecked against the primary team pinned in protected state for monitor child
+operations and before any remote deletion. Changing `spec.team` cannot replace that authorization
+identity. If a platform change revokes the pinned team while one of its CRs is terminating, the
+finalizer remains and reports `AuthorizationDenied`; restoring the grant lets the same deletion
+resume. This fail-closed behavior avoids using an old Ready status as continuing authority while
+preserving the normal self-service lifecycle for authorized namespaces. A monitor `Retain` release
+and deletion of an unverified or external read-only project binding perform only local cleanup, so
+they remain available after grant revocation.
+
 ## `SentryConnection`
 
 A connection selects one Sentry organization and defines platform-owned credentials, transport,
 compatibility, regional fencing, and readable aliases for integrations that already exist in
 Sentry. It never creates users, teams, repositories, or integrations.
+
+Token and optional CA Secret values are fetched through a direct API reader only after the
+platform-owned connection name, origin, and token Secret/key binding is authorized. The controller
+polls a Ready connection every five minutes (and failures every thirty seconds), so credential
+rotation remains automatic without a namespace-wide Secret watch.
 
 ```yaml
 apiVersion: sentryconfiguration.io/v1alpha1
@@ -102,7 +154,10 @@ fails closed instead of treating a previously pinned identity as proof that the 
 exists.
 
 For a normal single-region installation, omit `ownership`. Use `Reject` unless there is a reviewed
-migration requirement for existing Sentry projects.
+migration requirement for existing Sentry projects. `Adopt` also requires
+`allowProjectAdoption: true` in the effective platform grant. Adoption reads the existing remote
+identity and attached team list before creating protected ownership state; the requested primary
+team must be attached and every attached team must be allowed.
 
 ## `SentryAlertPolicy`
 

@@ -451,6 +451,40 @@ func (s *Store) GetClaim(ctx context.Context, installation, organization, slug s
 	return ClaimRecord{Name: name, ResourceVersion: secret.ResourceVersion, Claim: claim}, nil
 }
 
+// FindClaimForManager locates the sole protected claim owned by one exact Kubernetes resource UID.
+// It is used only for fail-closed deletion recovery when the mutable connection reference is no
+// longer trustworthy and the UID-scoped binding is absent.
+func (s *Store) FindClaimForManager(ctx context.Context, managerUID string) (ClaimRecord, error) {
+	if s == nil || s.Client == nil || s.Namespace == "" || managerUID == "" {
+		return ClaimRecord{}, ErrInvalidRecord
+	}
+	secrets := &corev1.SecretList{}
+	if err := s.Client.List(ctx, secrets, client.InNamespace(s.Namespace), client.MatchingLabels{recordTypeLabel: recordClaim}); err != nil {
+		return ClaimRecord{}, err
+	}
+	var result ClaimRecord
+	found := false
+	for index := range secrets.Items {
+		secret := &secrets.Items[index]
+		var claim ManagerClaim
+		if err := decodeSecret(secret, recordClaim, &claim); err != nil || validateClaim(claim) != nil || ClaimName(claim.Installation, claim.Organization, claim.Slug) != secret.Name {
+			return ClaimRecord{}, ErrInvalidRecord
+		}
+		if claim.Manager.UID != managerUID {
+			continue
+		}
+		if found {
+			return ClaimRecord{}, ErrInvalidRecord
+		}
+		result = ClaimRecord{Name: secret.Name, ResourceVersion: secret.ResourceVersion, Claim: claim}
+		found = true
+	}
+	if !found {
+		return ClaimRecord{}, ErrNotFound
+	}
+	return result, nil
+}
+
 func (s *Store) UpdateClaim(ctx context.Context, previous ClaimRecord, next ManagerClaim) (ClaimRecord, error) {
 	if err := validateClaim(next); err != nil || previous.Name != ClaimName(next.Installation, next.Organization, next.Slug) {
 		return ClaimRecord{}, ErrInvalidRecord

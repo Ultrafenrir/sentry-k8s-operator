@@ -24,7 +24,6 @@ import (
 	"net/url"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,12 +32,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sentryconfigurationv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/validation"
 )
@@ -46,11 +44,13 @@ import (
 // SentryConnectionReconciler reconciles a SentryConnection object
 type SentryConnectionReconciler struct {
 	client.Client
+	SecretReader      client.Reader
 	Scheme            *runtime.Scheme
 	OperatorNamespace string
 	Registry          *connectionruntime.Registry
 	Recorder          events.EventRecorder
 	Metrics           *Metrics
+	PlatformPolicy    *policy.Evaluator
 	ProbeConnection   func(context.Context, *sentryapi.Client, string) (string, error)
 }
 
@@ -81,7 +81,7 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	resourceFound = true
 	readyBefore = copyCondition(meta.FindStatusCondition(connection.Status.Conditions, "Ready"))
-	if r.Registry == nil || r.OperatorNamespace == "" {
+	if r.Registry == nil || r.SecretReader == nil || r.OperatorNamespace == "" || r.PlatformPolicy == nil {
 		return ctrl.Result{}, fmt.Errorf("connection runtime is not configured")
 	}
 	if err := validation.Connection(connection.Spec); err != nil {
@@ -91,8 +91,15 @@ func (r *SentryConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		return ctrl.Result{}, nil
 	}
+	if err := r.PlatformPolicy.AuthorizeConnection(connection.Name, connection.Spec); err != nil {
+		r.Registry.Delete(connection.Name)
+		if statusErr := r.setCredentialCondition(ctx, connection, metav1.ConditionFalse, "AuthorizationDenied", "The SentryConnection origin or token Secret reference is not bound by the platform authorization policy; no Secret was read and no API client was created."); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, nil
+	}
 
-	inputs, err := connectionruntime.LoadSecretInputs(ctx, r.Client, r.OperatorNamespace, connection.Spec)
+	inputs, err := connectionruntime.LoadSecretInputs(ctx, r.SecretReader, r.OperatorNamespace, connection.Spec)
 	if err != nil {
 		message := "One or more referenced Secret inputs are unavailable or invalid."
 		var secretErr *connectionruntime.SecretInputError
@@ -237,34 +244,13 @@ func probeSentryOrganization(ctx context.Context, apiClient *sentryapi.Client, o
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SentryConnectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.Registry == nil || r.OperatorNamespace == "" {
-		return fmt.Errorf("connection runtime and operator namespace are required")
+	if r.Registry == nil || r.SecretReader == nil || r.OperatorNamespace == "" {
+		return fmt.Errorf("connection runtime, uncached Secret reader, and operator namespace are required")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sentryconfigurationv1alpha1.SentryConnection{}, builder.WithPredicates(primaryResourcePredicate())).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.connectionsForSecret)).
 		Named("sentryconnection").
 		Complete(r)
-}
-
-func (r *SentryConnectionReconciler) connectionsForSecret(ctx context.Context, object client.Object) []reconcile.Request {
-	if object.GetNamespace() != r.OperatorNamespace {
-		return nil
-	}
-	connections := &sentryconfigurationv1alpha1.SentryConnectionList{}
-	if err := r.List(ctx, connections); err != nil {
-		return nil
-	}
-	requests := make([]reconcile.Request, 0)
-	for _, connection := range connections.Items {
-		for _, name := range connectionruntime.SecretNames(connection.Spec) {
-			if name == object.GetName() {
-				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Name: connection.Name}})
-				break
-			}
-		}
-	}
-	return requests
 }
 
 func (r *SentryConnectionReconciler) setCredentialCondition(ctx context.Context, connection *sentryconfigurationv1alpha1.SentryConnection, status metav1.ConditionStatus, reason, message string) error {
@@ -299,7 +285,7 @@ func (r *SentryConnectionReconciler) setProbeCondition(ctx context.Context, conn
 	setConnectionOwnershipStatus(connection)
 	meta.SetStatusCondition(&connection.Status.Conditions, metav1.Condition{
 		Type: "CredentialsReady", Status: metav1.ConditionTrue, ObservedGeneration: connection.Generation,
-		Reason: "SecretInputsLoaded", Message: "Referenced Secret inputs are loaded and watched for rotation.",
+		Reason: "SecretInputsLoaded", Message: "Referenced Secret inputs are loaded directly after authorization and polled for rotation.",
 	})
 	meta.SetStatusCondition(&connection.Status.Conditions, metav1.Condition{
 		Type: "Ready", Status: status, ObservedGeneration: connection.Generation, Reason: reason, Message: message,

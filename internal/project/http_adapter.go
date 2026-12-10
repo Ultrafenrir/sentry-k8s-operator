@@ -37,6 +37,10 @@ type projectResponse struct {
 	AbsoluteURL string `json:"absoluteUrl"`
 }
 
+type projectTeamResponse struct {
+	Slug string `json:"slug"`
+}
+
 func (a *HTTPAdapter) GetBySlug(ctx context.Context, organization, slug string) (RemoteProject, error) {
 	var response projectResponse
 	_, err := a.Client.DoJSON(ctx, sentryapi.Request{
@@ -49,6 +53,22 @@ func (a *HTTPAdapter) GetBySlug(ctx context.Context, organization, slug string) 
 		return RemoteProject{}, err
 	}
 	return remoteFromResponse(response), nil
+}
+
+func (a *HTTPAdapter) ListProjectTeams(ctx context.Context, organization, slug string) ([]string, error) {
+	responses, err := sentryapi.CollectPages[projectTeamResponse](ctx, a.Client,
+		"/api/0/projects/"+url.PathEscape(organization)+"/"+url.PathEscape(slug)+"/teams/", "list-project-teams-for-adoption")
+	if err != nil {
+		return nil, err
+	}
+	teams := make([]string, 0, len(responses))
+	for _, response := range responses {
+		if response.Slug == "" {
+			return nil, &sentryapi.APIError{Kind: sentryapi.ErrorDecode, StatusCode: http.StatusOK, Operation: "list-project-teams-for-adoption"}
+		}
+		teams = append(teams, response.Slug)
+	}
+	return teams, nil
 }
 
 func (a *HTTPAdapter) Create(ctx context.Context, request CreateRequest) (RemoteProject, error) {

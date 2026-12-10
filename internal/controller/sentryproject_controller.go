@@ -91,8 +91,8 @@ type SentryProjectReconciler struct {
 	Scheme   *runtime.Scheme
 	Registry *connectionruntime.Registry
 	Bindings *binding.Store
-	// OutputSecrets bypasses the Secret cache, which is deliberately limited to
-	// the distinct platform-credential and protected-state namespaces.
+	// OutputSecrets uses direct API reads and writes. Secret objects are excluded
+	// from the manager cache so credential material never enters an informer.
 	OutputSecrets            client.Client
 	ManagedBy                string
 	NewAdapter               AdapterFactory
@@ -108,6 +108,7 @@ type SentryProjectReconciler struct {
 	Recorder                 events.EventRecorder
 	Metrics                  *Metrics
 	Audit                    audit.Sink
+	PlatformPolicy           *policy.Evaluator
 }
 
 const projectDriftReconcileInterval = 30 * time.Second
@@ -136,12 +137,22 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	resourceFound = true
 	readyBefore = copyCondition(meta.FindStatusCondition(resource.Status.Conditions, "Ready"))
-	if r.Registry == nil || r.Bindings == nil || r.ManagedBy == "" {
+	if r.Registry == nil || r.Bindings == nil || r.ManagedBy == "" || r.PlatformPolicy == nil {
 		return ctrl.Result{}, fmt.Errorf("project runtime is not configured")
 	}
 	if !resource.DeletionTimestamp.IsZero() {
 		if !containsString(resource.Finalizers, sentryProjectFinalizer) {
 			return ctrl.Result{}, nil
+		}
+		hasState, stateErr := r.hasProtectedProjectDeletionState(ctx, resource)
+		if stateErr != nil {
+			return ctrl.Result{}, stateErr
+		}
+		if !hasState {
+			return ctrl.Result{}, r.removeFinalizer(ctx, resource)
+		}
+		if err := r.authorizeProjectDeletion(ctx, resource); err != nil {
+			return r.reportFailure(ctx, resource, "AuthorizationDenied", "Project deletion is blocked because its connection or primary team is not authorized by the current platform policy; no dependent resource or Sentry API mutation was attempted.")
 		}
 		return r.reconcileDelete(ctx, resource)
 	}
@@ -159,6 +170,9 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	if resource.Spec.Paused {
 		return r.reportFailure(ctx, resource, "Paused", "Reconciliation is paused; no Sentry API operation was attempted.")
+	}
+	if err := r.PlatformPolicy.AuthorizeConnectionReference(resource.Spec.Sentry); err != nil {
+		return r.reportFailure(ctx, resource, "AuthorizationDenied", "spec.sentry does not select the platform-bound SentryConnection; no Sentry API operation was attempted.")
 	}
 
 	connection, err := r.resolveConnection(ctx, resource)
@@ -196,6 +210,9 @@ func (r *SentryProjectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	if err := validation.ProjectCompatibility(effectiveResource.Spec, profile); err != nil {
 		return r.reportFailure(ctx, resource, "AlertPolicyIncompatible", "The effective alert policy is incompatible with the selected connection: "+err.Error())
+	}
+	if err := r.PlatformPolicy.AuthorizeProject(resource.Namespace, effectiveResource.Spec); err != nil {
+		return r.reportFailure(ctx, resource, "AuthorizationDenied", err.Error()+"; no Sentry API operation was attempted.")
 	}
 	result, err := r.engine(apiClient).Reconcile(ctx, projectruntime.Input{
 		Project:        resource,
@@ -500,6 +517,46 @@ func (r *SentryProjectReconciler) reconcileDelete(ctx context.Context, resource 
 	return ctrl.Result{}, r.removeFinalizer(ctx, resource)
 }
 
+func (r *SentryProjectReconciler) authorizeProjectDeletion(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject) error {
+	team := resource.Spec.Team
+	state, err := r.Bindings.GetBinding(ctx, string(resource.UID))
+	if err == nil {
+		if state.Binding.ExternalIdentity == "" || state.Binding.Origin == binding.OriginExternal && state.Binding.AccessMode == binding.AccessReadOnly {
+			return nil
+		}
+		if state.Binding.Origin != binding.OriginExternal || state.Binding.AccessMode != binding.AccessReadOnly {
+			team, err = protectedProjectTeam(resource, state)
+			if err != nil {
+				return err
+			}
+		}
+	} else if errors.Is(err, binding.ErrNotFound) {
+		claim, claimErr := r.Bindings.FindClaimForManager(ctx, string(resource.UID))
+		if claimErr != nil {
+			return claimErr
+		}
+		team = claim.Claim.Owner
+		return r.PlatformPolicy.AuthorizeProjectLifecycle(resource.Namespace, r.PlatformPolicy.ConnectionName(), team)
+	} else {
+		return err
+	}
+	return r.PlatformPolicy.AuthorizeProjectLifecycle(resource.Namespace, resource.Spec.Sentry, team)
+}
+
+func (r *SentryProjectReconciler) hasProtectedProjectDeletionState(ctx context.Context, resource *sentryconfigurationv1alpha1.SentryProject) (bool, error) {
+	if _, err := r.Bindings.GetBinding(ctx, string(resource.UID)); err == nil {
+		return true, nil
+	} else if !errors.Is(err, binding.ErrNotFound) {
+		return false, err
+	}
+	if _, err := r.Bindings.FindClaimForManager(ctx, string(resource.UID)); errors.Is(err, binding.ErrNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *SentryProjectReconciler) deleteDependentMonitors(ctx context.Context, project *sentryconfigurationv1alpha1.SentryProject) (bool, error) {
 	pending := false
 	cronMonitors := &sentryconfigurationv1alpha1.SentryCronMonitorList{}
@@ -627,7 +684,7 @@ func (r *SentryProjectReconciler) reconcileRetainCleanup(ctx context.Context, re
 }
 
 func (r *SentryProjectReconciler) engine(apiClient *sentryapi.Client) *projectruntime.Engine {
-	return &projectruntime.Engine{Bindings: r.Bindings, Adapter: r.projectAdapter(apiClient), ManagedBy: r.ManagedBy, Audit: r.Audit}
+	return &projectruntime.Engine{Bindings: r.Bindings, Adapter: r.projectAdapter(apiClient), ManagedBy: r.ManagedBy, Audit: r.Audit, PlatformPolicy: r.PlatformPolicy}
 }
 
 func (r *SentryProjectReconciler) projectAdapter(apiClient *sentryapi.Client) projectruntime.Adapter {

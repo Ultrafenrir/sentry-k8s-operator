@@ -36,6 +36,7 @@ import (
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/audit"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/binding"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/ownership"
+	platformpolicy "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
@@ -362,6 +363,35 @@ func TestExternalStandbyPromotesOnlyThroughExplicitAdoption(t *testing.T) {
 	}
 }
 
+func TestExternalStandbyPromotionRequiresPlatformAdoptionGrant(t *testing.T) {
+	t.Parallel()
+	engine, adapter, store := testEngine(t)
+	adapter.projects["checkout"] = RemoteProject{Identity: "external-id", Slug: "checkout", URL: "https://sentry.example/projects/checkout"}
+	input := managedInput("checkout", "candidate-uid", "payments")
+	input.Connection.Ownership = &sentryv1alpha1.ConnectionOwnership{Region: "eu-west-1", Role: sentryv1alpha1.ConnectionRoleStandby, Revision: 8}
+	input.Connection.ProjectManagement.UnmanagedProjects = sentryv1alpha1.UnmanagedProjectsStandby
+	if _, err := engine.Reconcile(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	engine.PlatformPolicy = projectPlatformPolicy(t, false)
+	input.Connection.Ownership.Role = sentryv1alpha1.ConnectionRoleActive
+	input.Connection.ProjectManagement.UnmanagedProjects = sentryv1alpha1.UnmanagedProjectsAdopt
+	input.Project.Generation++
+	if _, err := engine.Reconcile(context.Background(), input); !errors.Is(err, platformpolicy.ErrAuthorizationDenied) {
+		t.Fatalf("standby adoption grant error=%v", err)
+	}
+	if adapter.updateEvidenceCalls != 0 {
+		t.Fatalf("denied standby adoption updated ownership %d times", adapter.updateEvidenceCalls)
+	}
+	if _, err := store.GetClaim(context.Background(), "https://sentry.example", "company", "checkout"); !errors.Is(err, binding.ErrNotFound) {
+		t.Fatalf("denied standby adoption created claim: %v", err)
+	}
+	record, err := store.GetBinding(context.Background(), "candidate-uid")
+	if err != nil || record.Binding.Origin != binding.OriginExternal || record.Binding.AccessMode != binding.AccessReadOnly {
+		t.Fatalf("standby binding changed=%#v err=%v", record.Binding, err)
+	}
+}
+
 func TestStandbyProjectRejectsUnmanagedProjectByDefault(t *testing.T) {
 	t.Parallel()
 	engine, adapter, store := testEngine(t)
@@ -566,6 +596,25 @@ func TestExistingUnmarkedProjectIsAdoptedOnlyByActivePolicy(t *testing.T) {
 	}
 }
 
+func TestAdoptionRejectsRemoteProjectWithUnauthorizedTeamBeforeOwnership(t *testing.T) {
+	t.Parallel()
+	engine, adapter, store := testEngine(t)
+	adapter.projects["checkout"] = RemoteProject{Identity: "existing-id", Slug: "checkout"}
+	adapter.projectTeams = []string{"payments", "security"}
+	input := managedInput("checkout", "uid-one", "payments")
+	input.Connection.Ownership = &sentryv1alpha1.ConnectionOwnership{Region: "eu-west-1", Role: sentryv1alpha1.ConnectionRoleActive, Revision: 8}
+	input.Connection.ProjectManagement.UnmanagedProjects = sentryv1alpha1.UnmanagedProjectsAdopt
+	if _, err := engine.Reconcile(context.Background(), input); !errors.Is(err, platformpolicy.ErrAuthorizationDenied) {
+		t.Fatalf("adoption error=%v", err)
+	}
+	if adapter.updateEvidenceCalls != 0 {
+		t.Fatalf("unauthorized adoption updated ownership %d times", adapter.updateEvidenceCalls)
+	}
+	if _, err := store.GetBinding(context.Background(), "uid-one"); !errors.Is(err, binding.ErrNotFound) {
+		t.Fatalf("unauthorized adoption left binding: %v", err)
+	}
+}
+
 func TestAdoptionRecoversAppliedMarkerAfterLostUpdateResponse(t *testing.T) {
 	t.Parallel()
 
@@ -595,6 +644,60 @@ func TestAdoptionRecoversAppliedMarkerAfterLostUpdateResponse(t *testing.T) {
 	}
 	if got := engine.Audit.(*fakeAudit).outcomes(); !equalStrings(got, []string{"started/JournalSubmitted", "failed/ApplyFailed", "recovered/ResultRecovered"}) {
 		t.Fatalf("recovered adoption audit = %v", got)
+	}
+}
+
+func TestAdoptionRecoveryRechecksRevokedPlatformGrant(t *testing.T) {
+	t.Parallel()
+	engine, adapter, store := testEngine(t)
+	adapter.projects["checkout"] = RemoteProject{Identity: "existing-id", Slug: "checkout"}
+	adapter.loseUpdateResponse = true
+	input := managedInput("checkout", "uid-one", "payments")
+	input.Connection.Ownership = &sentryv1alpha1.ConnectionOwnership{Region: "eu-west-1", Role: sentryv1alpha1.ConnectionRoleActive, Revision: 8}
+	input.Connection.ProjectManagement.UnmanagedProjects = sentryv1alpha1.UnmanagedProjectsAdopt
+	if _, err := engine.Reconcile(context.Background(), input); err == nil {
+		t.Fatal("lost adoption response unexpectedly succeeded")
+	}
+	engine.PlatformPolicy = projectPlatformPolicy(t, false)
+	adapter.loseUpdateResponse = false
+	if _, err := engine.Reconcile(context.Background(), input); !errors.Is(err, platformpolicy.ErrAuthorizationDenied) {
+		t.Fatalf("revoked adoption recovery error=%v", err)
+	}
+	record, err := store.GetBinding(context.Background(), "uid-one")
+	if err != nil || record.Binding.Pending == nil {
+		t.Fatalf("revoked adoption binding=%#v err=%v", record.Binding, err)
+	}
+	if adapter.updateEvidenceCalls != 1 {
+		t.Fatalf("revoked adoption retried ownership mutation: %d", adapter.updateEvidenceCalls)
+	}
+}
+
+func TestAdoptionResumeRechecksRemoteTeamsBeforeOwnershipMutation(t *testing.T) {
+	t.Parallel()
+	engine, adapter, store := testEngine(t)
+	adapter.projects["checkout"] = RemoteProject{Identity: "existing-id", Slug: "checkout"}
+	input := managedInput("checkout", "uid-one", "payments")
+	input.Connection.Ownership = &sentryv1alpha1.ConnectionOwnership{Region: "eu-west-1", Role: sentryv1alpha1.ConnectionRoleActive, Revision: 8}
+	input.Connection.ProjectManagement.UnmanagedProjects = sentryv1alpha1.UnmanagedProjectsAdopt
+	auditSink := &fakeAudit{failAt: 1}
+	engine.Audit = auditSink
+	if _, err := engine.Reconcile(context.Background(), input); err == nil {
+		t.Fatal("adoption unexpectedly passed failed pre-mutation audit")
+	}
+	record, err := store.GetBinding(context.Background(), "uid-one")
+	if err != nil || record.Binding.Pending == nil || record.Binding.Pending.Phase != string(sentryapi.OperationSubmitted) {
+		t.Fatalf("pending adoption=%#v err=%v", record.Binding.Pending, err)
+	}
+	if adapter.updateEvidenceCalls != 0 {
+		t.Fatalf("failed audit updated ownership %d times", adapter.updateEvidenceCalls)
+	}
+	auditSink.failAt = 0
+	adapter.projectTeams = []string{"payments", "security"}
+	if _, err := engine.Reconcile(context.Background(), input); !errors.Is(err, platformpolicy.ErrAuthorizationDenied) {
+		t.Fatalf("resumed adoption team error=%v", err)
+	}
+	if adapter.updateEvidenceCalls != 0 {
+		t.Fatalf("unauthorized resumed adoption updated ownership %d times", adapter.updateEvidenceCalls)
 	}
 }
 
@@ -763,6 +866,25 @@ func TestVerifiedProjectRejectsPrimaryTeamChangeButStillDeletes(t *testing.T) {
 	result, err := engine.Delete(context.Background(), input)
 	if err != nil || !result.Complete || result.Retained || adapter.deleteCalls != 1 {
 		t.Fatalf("delete after invalid team change = %#v err=%v calls=%d", result, err, adapter.deleteCalls)
+	}
+}
+
+func TestDeleteUsesProtectedPrimaryTeamAfterGrantRevocation(t *testing.T) {
+	t.Parallel()
+	engine, adapter, _ := testEngine(t)
+	input := managedInput("checkout", "uid-one", "payments")
+	if _, err := engine.Reconcile(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	engine.PlatformPolicy = projectPlatformPolicyForTeams(t, false, "backend")
+	input.Project.Generation++
+	input.Project.Spec.Team = "backend"
+	input.Project.Spec.Lifecycle.OnDelete = sentryv1alpha1.OnDeleteDeleteProject
+	if _, err := engine.Delete(context.Background(), input); !errors.Is(err, platformpolicy.ErrAuthorizationDenied) {
+		t.Fatalf("revoked protected team deletion error=%v", err)
+	}
+	if adapter.deleteCalls != 0 {
+		t.Fatalf("revoked protected team received DELETE: %d", adapter.deleteCalls)
 	}
 }
 
@@ -1258,6 +1380,14 @@ type fakeAdapter struct {
 	loseUpdateResponse  bool
 	releaseCalls        int
 	loseReleaseResponse bool
+	projectTeams        []string
+}
+
+func (a *fakeAdapter) ListProjectTeams(context.Context, string, string) ([]string, error) {
+	if a.projectTeams != nil {
+		return append([]string(nil), a.projectTeams...), nil
+	}
+	return []string{"payments"}, nil
 }
 
 type failOnceDeleteClient struct {
@@ -1393,7 +1523,30 @@ func testEngine(t *testing.T) (*Engine, *fakeAdapter, *binding.Store) {
 	}
 	store := &binding.Store{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Namespace: "operator"}
 	adapter := &fakeAdapter{projects: make(map[string]RemoteProject)}
-	return &Engine{Bindings: store, Adapter: adapter, ManagedBy: "company-sentry-op", Audit: &fakeAudit{}}, adapter, store
+	platformPolicy, err := platformpolicy.NewEvaluator(platformpolicy.PlatformConfig{
+		Connection:   platformpolicy.ConnectionBinding{Name: "main", Origin: "https://sentry.example", TokenSecretRef: sentryv1alpha1.SecretKeyReference{Name: "token", Key: "token"}},
+		DefaultGrant: platformpolicy.Grant{AllowedTeams: []string{"payments", "backend", "platform", "missing-team"}, AllowProjectAdoption: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Engine{Bindings: store, Adapter: adapter, ManagedBy: "company-sentry-op", Audit: &fakeAudit{}, PlatformPolicy: platformPolicy}, adapter, store
+}
+
+func projectPlatformPolicy(t *testing.T, allowAdoption bool) *platformpolicy.Evaluator {
+	return projectPlatformPolicyForTeams(t, allowAdoption, "payments", "backend", "platform", "missing-team")
+}
+
+func projectPlatformPolicyForTeams(t *testing.T, allowAdoption bool, teams ...string) *platformpolicy.Evaluator {
+	t.Helper()
+	evaluator, err := platformpolicy.NewEvaluator(platformpolicy.PlatformConfig{
+		Connection:   platformpolicy.ConnectionBinding{Name: "main", Origin: "https://sentry.example", TokenSecretRef: sentryv1alpha1.SecretKeyReference{Name: "token", Key: "token"}},
+		DefaultGrant: platformpolicy.Grant{AllowedTeams: teams, AllowProjectAdoption: allowAdoption},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evaluator
 }
 
 type fakeAudit struct {
@@ -1445,7 +1598,7 @@ func managedInput(name, uid, namespace string) Input {
 	return Input{
 		Project: &sentryv1alpha1.SentryProject{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(uid), Generation: 1},
-			Spec:       sentryv1alpha1.SentryProjectSpec{Team: "payments"},
+			Spec:       sentryv1alpha1.SentryProjectSpec{Sentry: "main", Team: "payments"},
 		},
 		ConnectionName: "main",
 		Connection:     testConnectionSpec(),

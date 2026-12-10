@@ -33,6 +33,7 @@ import (
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitor"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 )
 
@@ -131,6 +132,38 @@ func resolveMonitorProject(ctx context.Context, kube client.Client, registry *co
 		return monitorProject{}, errMonitorProtectedStateMismatch
 	}
 	return monitorProject{Project: project, Connection: connection, Client: apiClient, Binding: state}, nil
+}
+
+func protectedProjectTeam(project *sentryv1alpha1.SentryProject, state binding.BindingRecord) (string, error) {
+	if project == nil || state.Binding.Project.UID != string(project.UID) || state.Binding.Project.Namespace != project.Namespace || state.Binding.Project.Name != project.Name || state.Binding.Connection != project.Spec.Sentry {
+		return "", policy.ErrAuthorizationDenied
+	}
+	if state.Binding.PrimaryTeam != "" {
+		return state.Binding.PrimaryTeam, nil
+	}
+	if state.Binding.Owner != "" {
+		return state.Binding.Owner, nil
+	}
+	return "", policy.ErrAuthorizationDenied
+}
+
+func authorizeMonitorDeletion(ctx context.Context, kube client.Client, bindings *binding.Store, evaluator *policy.Evaluator, namespace, projectName, ownerTeam string) error {
+	if kube == nil || bindings == nil || evaluator == nil || namespace == "" || projectName == "" {
+		return policy.ErrAuthorizationDenied
+	}
+	project := &sentryv1alpha1.SentryProject{}
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: namespace, Name: projectName}, project); err != nil {
+		return err
+	}
+	state, err := bindings.GetBinding(ctx, string(project.UID))
+	if err != nil {
+		return err
+	}
+	projectTeam, err := protectedProjectTeam(project, state)
+	if err != nil {
+		return err
+	}
+	return evaluator.AuthorizeMonitor(namespace, project.Spec.Sentry, projectTeam, ownerTeam)
 }
 
 func desiredDigest(value any) string {

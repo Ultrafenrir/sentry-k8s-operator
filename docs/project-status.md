@@ -35,6 +35,16 @@ The default chart installs the operator and one connection. Project, policy, and
 belong to application teams. Metrics use HTTP. The deployment has no admission server, certificate
 manager, or network-policy dependency.
 
+The controller also consumes a platform-owned authorization policy rendered by Helm. It binds the
+single connection origin and token Secret/key, applies a convenient default team/credential grant
+or a replacing namespace-specific grant, and checks all team, adoption, and credential-destination
+operations before Secret reads or Sentry mutations. Existing-project adoption is disabled unless
+the effective grant opts in and the observed remote identity and attached teams are authorized.
+Connection credentials use an uncached reader after authorization; child resources and deletion
+paths recheck the current parent-team grant rather than inheriting authority from stale Ready
+status. Direct, Standby-promotion, and resumed adoption share the same immediate pre-mutation team
+and identity checks.
+
 Compatibility with a Kubernetes or Sentry version must be demonstrated by tests against that
 version; the Helm chart does not block installation based on the Kubernetes server version.
 Generated CRDs intentionally avoid CEL `x-kubernetes-validations` so older API servers can install

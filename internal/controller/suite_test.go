@@ -33,8 +33,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	sentryconfigurationv1alpha1 "github.com/Ultrafenrir/sentry-kubernetes-operator/api/v1alpha1"
+	platformpolicy "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	// +kubebuilder:scaffold:imports
 )
+
+func testPlatformPolicy(name, origin, secretName, secretKey string) *platformpolicy.Evaluator {
+	evaluator, err := platformpolicy.NewEvaluator(platformpolicy.PlatformConfig{
+		Connection:   platformpolicy.ConnectionBinding{Name: name, Origin: origin, TokenSecretRef: sentryconfigurationv1alpha1.SecretKeyReference{Name: secretName, Key: secretKey}},
+		DefaultGrant: platformpolicy.Grant{AllowedTeams: []string{"payments", "backend", "platform", "missing-team"}, AllowProjectAdoption: true},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return evaluator
+}
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.

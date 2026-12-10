@@ -38,7 +38,6 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -54,6 +53,7 @@ import (
 	connectionruntime "github.com/Ultrafenrir/sentry-kubernetes-operator/internal/connection"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/controller"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/monitorstate"
+	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/policy"
 	"github.com/Ultrafenrir/sentry-kubernetes-operator/internal/sentryapi"
 	// +kubebuilder:scaffold:imports
 )
@@ -112,6 +112,7 @@ func main() {
 	var operatorNamespace string
 	var stateNamespace string
 	var managedBy string
+	var authorizationConfig string
 	var enableLeaderElection bool
 	var leaderElectionID string
 	var probeAddr string
@@ -138,6 +139,8 @@ func main() {
 		"Namespace for protected binding and operation state Secrets.")
 	flag.StringVar(&managedBy, "managed-by", "company-sentry-op",
 		"Lowercase human-readable operator alias embedded in external ownership markers.")
+	flag.StringVar(&authorizationConfig, "authorization-config", "",
+		"Platform-owned JSON authorization policy for the connection, teams, adoption, and credential destinations.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -151,8 +154,13 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
-	if operatorNamespace == "" || stateNamespace == "" || leaderElectionID == "" {
+	if operatorNamespace == "" || stateNamespace == "" || leaderElectionID == "" || authorizationConfig == "" {
 		setupLog.Error(errors.New("invalid manager configuration"), "Namespaces and leader election ID must be valid")
+		os.Exit(1)
+	}
+	platformPolicy, err := policy.ParsePlatformConfig(authorizationConfig)
+	if err != nil {
+		setupLog.Error(err, "Platform authorization policy is invalid")
 		os.Exit(1)
 	}
 
@@ -199,15 +207,9 @@ func main() {
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
-	secretNamespaces := map[string]cache.Config{
-		operatorNamespace: {},
-		stateNamespace:    {},
-	}
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme: scheme,
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Secret{}: {Namespaces: secretNamespaces},
-		}},
+		Scheme:                 scheme,
+		Client:                 client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
 		Metrics:                metricsServerOptions,
 		WebhookServer:          newDisabledWebhookServer(),
 		HealthProbeBindAddress: probeAddr,
@@ -268,11 +270,13 @@ func main() {
 	mutationAudit := &audit.LogSink{Logger: ctrl.Log.WithName("mutation-audit")}
 	if err := (&controller.SentryConnectionReconciler{
 		Client:            mgr.GetClient(),
+		SecretReader:      uncachedClient,
 		Scheme:            mgr.GetScheme(),
 		OperatorNamespace: operatorNamespace,
 		Registry:          connectionRegistry,
 		Recorder:          mgr.GetEventRecorder("sentryconnection-controller"),
 		Metrics:           controllerMetrics,
+		PlatformPolicy:    platformPolicy,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryconnection")
 		os.Exit(1)
@@ -285,15 +289,16 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.SentryProjectReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		Registry:      connectionRegistry,
-		Bindings:      bindingStore,
-		OutputSecrets: uncachedClient,
-		ManagedBy:     managedBy,
-		Recorder:      mgr.GetEventRecorder("sentryproject-controller"),
-		Metrics:       controllerMetrics,
-		Audit:         mutationAudit,
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		Registry:       connectionRegistry,
+		Bindings:       bindingStore,
+		OutputSecrets:  uncachedClient,
+		ManagedBy:      managedBy,
+		Recorder:       mgr.GetEventRecorder("sentryproject-controller"),
+		Metrics:        controllerMetrics,
+		Audit:          mutationAudit,
+		PlatformPolicy: platformPolicy,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryproject")
 		os.Exit(1)
@@ -301,8 +306,9 @@ func main() {
 	if err := (&controller.SentryCronMonitorReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Registry: connectionRegistry,
 		ProjectBindings: bindingStore, MonitorBindings: monitorBindingStore,
-		Audit:    mutationAudit,
-		Recorder: mgr.GetEventRecorder("sentrycronmonitor-controller"), Metrics: controllerMetrics,
+		Audit:          mutationAudit,
+		PlatformPolicy: platformPolicy,
+		Recorder:       mgr.GetEventRecorder("sentrycronmonitor-controller"), Metrics: controllerMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentrycronmonitor")
 		os.Exit(1)
@@ -310,8 +316,9 @@ func main() {
 	if err := (&controller.SentryUptimeMonitorReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Registry: connectionRegistry,
 		ProjectBindings: bindingStore, MonitorBindings: monitorBindingStore, SecretClient: uncachedClient,
-		Audit:    mutationAudit,
-		Recorder: mgr.GetEventRecorder("sentryuptimemonitor-controller"), Metrics: controllerMetrics,
+		Audit:          mutationAudit,
+		PlatformPolicy: platformPolicy,
+		Recorder:       mgr.GetEventRecorder("sentryuptimemonitor-controller"), Metrics: controllerMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sentryuptimemonitor")
 		os.Exit(1)

@@ -315,10 +315,27 @@ func (a *ModernHTTPAdapter) cleanupSuperseded(ctx context.Context, organization,
 		if !owned || parsed.Project != projectSlug || parsed.Key != key || parsed.Marker != marker || workflow.Name == workflowName {
 			continue
 		}
-		if !issue && len(workflow.DetectorIDs) != 0 {
+		if issue {
+			linked, linkedErr := a.listWorkflowDetectors(ctx, organization, workflow.ID)
+			if linkedErr != nil {
+				return linkedErr
+			}
+			if len(linked) != 1 {
+				continue
+			}
+			detector, found, getErr := a.getDetector(ctx, organization, projectSlug, linked[0].ID)
+			if getErr != nil {
+				return getErr
+			}
+			if !found || detector.Type != "issue_stream" || !containsID(detector.WorkflowIDs, workflow.ID) {
+				continue
+			}
+			if err := a.deleteOne(ctx, organization, "workflows", workflow.ID); err != nil {
+				return err
+			}
 			continue
 		}
-		if err := a.deleteOne(ctx, organization, "workflows", workflow.ID); err != nil {
+		if err := a.deleteWorkflowIfUnlinked(ctx, organization, workflow.ID); err != nil {
 			return err
 		}
 	}
@@ -482,7 +499,7 @@ func (a *ModernHTTPAdapter) Update(ctx context.Context, adapter, organization, p
 		return Observed{}, err
 	}
 	if workflow.ID != identity.Workflow {
-		if err := a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, identity.Workflow); err != nil {
+		if err := a.deleteWorkflowIfUnlinked(ctx, organization, identity.Workflow); err != nil {
 			return Observed{}, err
 		}
 		identity.Workflow = workflow.ID
@@ -513,7 +530,7 @@ func (a *ModernHTTPAdapter) SetEnabled(ctx context.Context, adapter, organizatio
 			return Observed{}, splitErr
 		}
 		identity.Workflow = newWorkflow.ID
-		if err := a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, pair.workflow.ID); err != nil {
+		if err := a.deleteWorkflowIfUnlinked(ctx, organization, pair.workflow.ID); err != nil {
 			return Observed{}, err
 		}
 	} else if err := a.putEnabled(ctx, organization, "workflows", identity.Workflow, enabled); err != nil {
@@ -553,9 +570,24 @@ func (a *ModernHTTPAdapter) Delete(ctx context.Context, adapter, organization, p
 		if err := a.deleteOne(ctx, organization, "detectors", identity.Detector); err != nil {
 			return err
 		}
-		return a.deleteWorkflowIfUnlinked(ctx, organization, projectSlug, identity.Workflow)
+		return a.deleteWorkflowIfUnlinked(ctx, organization, identity.Workflow)
+	}
+	// Issue-stream detectors are shared by design, but an alert workflow must still be
+	// exclusive to this detector before deletion. Provider behavior for deleting a workflow
+	// linked to multiple detectors is not assumed; fail closed instead of risking other projects.
+	_, pair, err := a.requirePair(ctx, organization, projectSlug, identityValue)
+	if err != nil || !workflowExclusiveToDetector(pair.workflow, identity.Detector) {
+		return errors.Join(ErrModernInvalidState, err)
+	}
+	linked, err := a.listWorkflowDetectors(ctx, organization, pair.workflow.ID)
+	if err != nil || len(linked) != 1 || linked[0].ID != identity.Detector {
+		return errors.Join(ErrModernInvalidState, err)
 	}
 	return a.deleteOne(ctx, organization, "workflows", identity.Workflow)
+}
+
+func workflowExclusiveToDetector(workflow modernWorkflowResponse, detector string) bool {
+	return detector != "" && len(workflow.DetectorIDs) == 1 && workflow.DetectorIDs[0] == detector
 }
 
 type modernPair struct {
@@ -792,25 +824,39 @@ func (a *ModernHTTPAdapter) findReusableWorkflow(ctx context.Context, organizati
 	return modernWorkflowResponse{}, nil
 }
 
-func (a *ModernHTTPAdapter) deleteWorkflowIfUnlinked(ctx context.Context, organization, projectSlug, identity string) error {
+func (a *ModernHTTPAdapter) deleteWorkflowIfUnlinked(ctx context.Context, organization, identity string) error {
 	workflow, found, err := a.getWorkflow(ctx, organization, identity)
 	if err != nil || !found {
 		return err
 	}
-	// Sentry may keep deleted detector IDs in workflow.detectorIds. Treat that
-	// field only as a candidate list and verify live detector relationships from
-	// the project detector collection before preserving a shared workflow.
-	path := organizationPath(organization) + "detectors/?project=" + url.QueryEscape(projectSlug) + "&type=metric_issue"
-	detectors, err := sentryapi.CollectPages[modernDetectorResponse](ctx, a.Client, path, "list-modern-detectors-for-workflow-cleanup")
+	linked, err := a.listWorkflowDetectors(ctx, organization, workflow.ID)
 	if err != nil {
 		return err
 	}
-	for _, detector := range detectors {
-		if containsID(detector.WorkflowIDs, workflow.ID) {
-			return nil
-		}
+	if len(linked) != 0 {
+		return nil
 	}
 	return a.deleteOne(ctx, organization, "workflows", identity)
+}
+
+func (a *ModernHTTPAdapter) listWorkflowDetectors(ctx context.Context, organization, workflowID string) ([]modernDetectorResponse, error) {
+	if workflowID == "" {
+		return nil, ErrModernInvalidState
+	}
+	detectors, err := sentryapi.CollectPages[modernDetectorResponse](ctx, a.Client, organizationPath(organization)+"detectors/", "list-modern-detectors-for-workflow-fence")
+	if err != nil {
+		return nil, err
+	}
+	linked := make([]modernDetectorResponse, 0, 1)
+	for _, detector := range detectors {
+		if detector.ID == "" {
+			return nil, ErrModernInvalidState
+		}
+		if containsID(detector.WorkflowIDs, workflowID) {
+			linked = append(linked, detector)
+		}
+	}
+	return linked, nil
 }
 
 func (a *ModernHTTPAdapter) cloneWorkflowForDetector(ctx context.Context, organization string, workflow modernWorkflowResponse, detector modernDetectorResponse, enabled bool) (modernWorkflowResponse, error) {

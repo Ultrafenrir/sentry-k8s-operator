@@ -50,6 +50,7 @@ var _ = Describe("SentryProject validation", func() {
 		reconciler := &SentryProjectReconciler{
 			Client: k8sClient, Registry: connectionruntime.NewRegistry(),
 			Bindings: &binding.Store{Client: k8sClient, Namespace: "default"}, ManagedBy: "test-operator",
+			PlatformPolicy: testPlatformPolicy("connection-that-does-not-exist", "https://sentry.example.test", "token", "token"),
 		}
 		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: project.Namespace, Name: project.Name}})
 		Expect(err).NotTo(HaveOccurred())

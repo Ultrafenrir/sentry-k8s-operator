@@ -74,8 +74,8 @@ var _ = Describe("SentryConnection Controller", func() {
 		Entry("rate limit", &sentryapi.APIError{Kind: sentryapi.ErrorRateLimited, StatusCode: http.StatusTooManyRequests}, metav1.ConditionUnknown, "CredentialsNotVerified", "SentryRateLimited", "HTTP 429"),
 	)
 
-	It("converges a bounded connection thundering herd without dynamic metric labels", func() {
-		const connectionCount = 40
+	It("reports a missing bound connection Secret without dynamic metric labels", func() {
+		const connectionCount = 1
 		loadContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		DeferCleanup(cancel)
 		names := make([]string, connectionCount)
@@ -106,8 +106,9 @@ var _ = Describe("SentryConnection Controller", func() {
 		metrics, err := NewMetrics(prometheus.NewRegistry())
 		Expect(err).NotTo(HaveOccurred())
 		reconciler := &SentryConnectionReconciler{
-			Client: k8sClient, Scheme: k8sClient.Scheme(), OperatorNamespace: "default",
+			Client: k8sClient, SecretReader: k8sClient, Scheme: k8sClient.Scheme(), OperatorNamespace: "default",
 			Registry: connectionruntime.NewRegistry(), Metrics: metrics,
+			PlatformPolicy: testPlatformPolicy(names[0], "https://sentry.example.invalid", "missing-load-secret-00", "token"),
 		}
 		type reconcileResult struct {
 			name   string
@@ -212,14 +213,16 @@ var _ = Describe("SentryConnection Controller", func() {
 				Expect(errors.IsNotFound(err)).To(BeTrue())
 			}
 		})
-		It("loads and rotates Secret inputs without recreating the connection client", func() {
+		It("loads and polls rotated Secret inputs without recreating the connection client", func() {
 			By("Reconciling the created resource")
 			registry := connectionruntime.NewRegistry()
 			controllerReconciler := &SentryConnectionReconciler{
 				Client:            k8sClient,
+				SecretReader:      k8sClient,
 				Scheme:            k8sClient.Scheme(),
 				OperatorNamespace: operatorNamespace,
 				Registry:          registry,
+				PlatformPolicy:    testPlatformPolicy(resourceName, "https://sentry.example.test", "sentry-token", "token"),
 				ProbeConnection: func(context.Context, *sentryapi.Client, string) (string, error) {
 					return "company", nil
 				},
@@ -236,11 +239,6 @@ var _ = Describe("SentryConnection Controller", func() {
 
 			secret := &corev1.Secret{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "sentry-token", Namespace: operatorNamespace}, secret)).To(Succeed())
-			requests := controllerReconciler.connectionsForSecret(ctx, secret)
-			Expect(requests).To(ConsistOf(reconcile.Request{NamespacedName: typeNamespacedName}))
-			outside := secret.DeepCopy()
-			outside.Namespace = "other"
-			Expect(controllerReconciler.connectionsForSecret(ctx, outside)).To(BeEmpty())
 			secret.Data["token"] = []byte("token-two")
 			Expect(k8sClient.Update(ctx, secret)).To(Succeed())
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
@@ -276,7 +274,8 @@ var _ = Describe("SentryConnection Controller", func() {
 			_, found := registry.Get(resourceName)
 			Expect(found).To(BeTrue())
 			reconciler := &SentryConnectionReconciler{
-				Client: k8sClient, Scheme: k8sClient.Scheme(), OperatorNamespace: operatorNamespace, Registry: registry,
+				Client: k8sClient, SecretReader: k8sClient, Scheme: k8sClient.Scheme(), OperatorNamespace: operatorNamespace, Registry: registry,
+				PlatformPolicy: testPlatformPolicy(resourceName, "https://sentry.example.test", "sentry-token", "token"),
 				ProbeConnection: func(context.Context, *sentryapi.Client, string) (string, error) {
 					probes++
 					return "company", nil

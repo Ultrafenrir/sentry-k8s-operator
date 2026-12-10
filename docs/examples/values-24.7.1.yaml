@@ -34,5 +34,15 @@ sentryConnection:
               - name: checkout
                 sentryName: company/checkout
 
+authorization:
+  allowedTeams: [payments]
+  allowProjectAdoption: false
+  credentials:
+    - secretName: sentry-project-inputs
+      key: security-token
+      purposes: [ProjectSecurityToken]
+      destinations: [https://sentry-24.example.com]
+  namespaceGrants: {}
+
 controllerMonitoring:
   enabled: false

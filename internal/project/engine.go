@@ -138,6 +138,12 @@ type Adapter interface {
 	Delete(ctx context.Context, organization, slug string) error
 }
 
+// AdoptionTeamAdapter exposes the actual teams attached to an existing remote project. Adoption
+// is refused when an adapter cannot provide this evidence.
+type AdoptionTeamAdapter interface {
+	ListProjectTeams(ctx context.Context, organization, slug string) ([]string, error)
+}
+
 // RegionalOwnershipAdapter updates only the compact regional evidence embedded in the
 // project display name. Engines require it before taking over an existing lower revision.
 type RegionalOwnershipAdapter interface {
@@ -182,13 +188,14 @@ type Engine struct {
 	Audit     audit.Sink
 	Clock     ownership.Clock
 	// FencingDelay defaults to five seconds when zero.
-	FencingDelay time.Duration
+	FencingDelay   time.Duration
+	PlatformPolicy *policy.Evaluator
 }
 
 var ErrAuditUnavailable = errors.New("project mutation audit is unavailable")
 
 func (e *Engine) Reconcile(ctx context.Context, input Input) (Result, error) {
-	if e.Bindings == nil || e.Adapter == nil || e.ManagedBy == "" || input.Project == nil || input.Project.UID == "" {
+	if e.Bindings == nil || e.Adapter == nil || e.ManagedBy == "" || e.PlatformPolicy == nil || input.Project == nil || input.Project.UID == "" {
 		return Result{}, &Error{Reason: ReasonInvalidState}
 	}
 	installation := input.CanonicalInstallation
@@ -201,6 +208,9 @@ func (e *Engine) Reconcile(ctx context.Context, input Input) (Result, error) {
 	}
 	decision, err := policy.EvaluateProject(input.Project.Namespace, input.Project.Spec, input.Connection)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := e.PlatformPolicy.AuthorizeProject(input.Project.Namespace, input.Project.Spec); err != nil {
 		return Result{}, err
 	}
 	if input.Connection.Ownership != nil && input.Connection.Ownership.Role == sentryv1alpha1.ConnectionRoleStandby {
@@ -326,7 +336,7 @@ func (e *Engine) matchesStandbyManagedSource(ctx context.Context, candidate bind
 // Delete applies Retain or guarded DeleteProject semantics. A caller removes the finalizer
 // only when Complete is true.
 func (e *Engine) Delete(ctx context.Context, input Input) (DeletionResult, error) {
-	if e.Bindings == nil || e.Adapter == nil || input.Project == nil || input.Project.UID == "" {
+	if e.Bindings == nil || e.Adapter == nil || e.PlatformPolicy == nil || input.Project == nil || input.Project.UID == "" {
 		return DeletionResult{}, &Error{Reason: ReasonInvalidState}
 	}
 	if e.Audit == nil {
@@ -342,6 +352,16 @@ func (e *Engine) Delete(ctx context.Context, input Input) (DeletionResult, error
 	}
 	state, err := e.Bindings.GetBinding(ctx, string(input.Project.UID))
 	if errors.Is(err, binding.ErrNotFound) {
+		claim, claimErr := e.Bindings.GetClaim(ctx, installation, input.Connection.Organization, input.Project.Name)
+		if errors.Is(claimErr, binding.ErrNotFound) {
+			return e.recoverMissingBinding(ctx, input, installation)
+		}
+		if claimErr != nil {
+			return DeletionResult{}, &Error{Reason: ReasonOwnershipLost, cause: claimErr}
+		}
+		if authErr := e.PlatformPolicy.AuthorizeProjectLifecycle(input.Project.Namespace, input.ConnectionName, claim.Claim.Owner); authErr != nil {
+			return DeletionResult{}, authErr
+		}
 		return e.recoverMissingBinding(ctx, input, installation)
 	}
 	if err != nil {
@@ -355,6 +375,16 @@ func (e *Engine) Delete(ctx context.Context, input Input) (DeletionResult, error
 	}
 	if input.Project.Spec.Lifecycle.OnDelete != sentryv1alpha1.OnDeleteDeleteProject && state.Binding.AccessMode == binding.AccessReadOnly {
 		return e.releaseReadOnlyBinding(ctx, input)
+	}
+	authorizedTeam := state.Binding.PrimaryTeam
+	if authorizedTeam == "" {
+		authorizedTeam = state.Binding.Owner
+	}
+	if state.Binding.Origin == binding.OriginExternal && state.Binding.AccessMode == binding.AccessReadOnly {
+		authorizedTeam = input.Project.Spec.Team
+	}
+	if err := e.PlatformPolicy.AuthorizeProjectLifecycle(input.Project.Namespace, input.ConnectionName, authorizedTeam); err != nil {
+		return DeletionResult{}, err
 	}
 	decision, err := policy.EvaluateProject(input.Project.Namespace, input.Project.Spec, input.Connection)
 	if err != nil || decision.AccessMode != binding.AccessManage {
@@ -741,6 +771,18 @@ func (e *Engine) reconcileManaged(ctx context.Context, input Input, installation
 		!matchesStaticManagedContext(bindingRecord.Binding, input, installation, slug, decision.Owner, marker) {
 		return Result{}, &Error{Reason: ReasonOwnershipLost}
 	}
+	if bindingRecord.Binding.Origin == binding.OriginExternal && bindingRecord.Binding.AccessMode == binding.AccessReadOnly {
+		remote, getErr := e.Adapter.GetBySlug(ctx, input.Connection.Organization, slug)
+		if getErr != nil {
+			return Result{}, getErr
+		}
+		if remote.Identity != bindingRecord.Binding.ExternalIdentity || remote.Slug != slug || remote.Marker != nil || remote.RegionalEvidence != nil {
+			return Result{}, &Error{Reason: ReasonOwnershipLost}
+		}
+		if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+			return Result{}, err
+		}
+	}
 	claimRecord, claimCreated, err := e.Bindings.AcquireClaim(ctx, claim)
 	if errors.Is(err, binding.ErrOwnershipConflict) {
 		return Result{}, &Error{Reason: ReasonOwnershipConflict}
@@ -939,22 +981,24 @@ func (e *Engine) promoteExternalStandbyByAdoption(ctx context.Context, input Inp
 	if input.Connection.ProjectManagement.UnmanagedProjects != sentryv1alpha1.UnmanagedProjectsAdopt || regional == nil || evidence == nil || state.Project.UID != string(project.UID) || state.Project.Namespace != project.Namespace || state.Project.Name != project.Name || state.Connection != input.ConnectionName || state.Organization != input.Connection.Organization || state.Slug != project.Name || state.Origin != binding.OriginExternal || state.AccessMode != binding.AccessReadOnly || state.ExternalIdentity == "" || claim.Claim.Manager.UID != string(project.UID) || claim.Claim.Owner != decision.Owner || claim.Claim.Handoff != nil {
 		return Result{}, &Error{Reason: ReasonOwnershipLost}
 	}
-	if claim.Claim.ExternalIdentity == "" {
-		nextClaim := claim.Claim
-		nextClaim.ExternalIdentity = state.ExternalIdentity
-		var err error
-		claim, err = e.Bindings.UpdateClaim(ctx, claim, nextClaim)
-		if err != nil {
-			return Result{}, err
-		}
-	} else if claim.Claim.ExternalIdentity != state.ExternalIdentity {
-		return Result{}, &Error{Reason: ReasonOwnershipLost}
-	}
 	remote, err := e.Adapter.GetBySlug(ctx, state.Organization, state.Slug)
 	if err != nil {
 		return Result{}, err
 	}
 	if remote.Identity != state.ExternalIdentity || remote.Slug != state.Slug || remote.Marker != nil || remote.RegionalEvidence != nil {
+		return Result{}, &Error{Reason: ReasonOwnershipLost}
+	}
+	if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+		return Result{}, err
+	}
+	if claim.Claim.ExternalIdentity == "" {
+		nextClaim := claim.Claim
+		nextClaim.ExternalIdentity = state.ExternalIdentity
+		claim, err = e.Bindings.UpdateClaim(ctx, claim, nextClaim)
+		if err != nil {
+			return Result{}, err
+		}
+	} else if claim.Claim.ExternalIdentity != state.ExternalIdentity {
 		return Result{}, &Error{Reason: ReasonOwnershipLost}
 	}
 	next := state
@@ -964,6 +1008,7 @@ func (e *Engine) promoteExternalStandbyByAdoption(ctx context.Context, input Inp
 	next.AccessMode = binding.AccessManage
 	next.Marker = &marker
 	next.RegionalOwnership = regional
+	next.PrimaryTeam = input.Project.Spec.Team
 	next.ManagerUID = string(project.UID)
 	next.ClaimName = claim.Name
 	next.Pending = &binding.OperationState{
@@ -1040,6 +1085,9 @@ func (e *Engine) reconcileAdoption(ctx context.Context, input Input, installatio
 	if regional == nil || evidence == nil || input.Connection.Ownership == nil || input.Connection.Ownership.Role != sentryv1alpha1.ConnectionRoleActive || remote.Identity == "" || remote.Slug != input.Project.Name {
 		return Result{}, &Error{Reason: ReasonInvalidState}
 	}
+	if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+		return Result{}, err
+	}
 	reference := projectReference(input.Project)
 	claim := binding.ManagerClaim{
 		Version: binding.CurrentVersion, Installation: installation,
@@ -1096,6 +1144,9 @@ func (e *Engine) continueAdoption(ctx context.Context, input Input, record bindi
 		return Result{}, &Error{Reason: ReasonOwnershipLost}
 	}
 	if remote.RegionalEvidence != nil && ownership.ValidateEvidence(ownership.Local{Marker: *regional, Active: true}, *remote.RegionalEvidence) == nil {
+		if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+			return Result{}, err
+		}
 		if err := e.recordAudit(ctx, input, audit.ActionUpdate, audit.OutcomeRecovered, audit.ReasonResultRecovered); err != nil {
 			return Result{}, err
 		}
@@ -1103,6 +1154,9 @@ func (e *Engine) continueAdoption(ctx context.Context, input Input, record bindi
 	}
 	if remote.Marker != nil || remote.RegionalEvidence != nil {
 		return Result{}, &Error{Reason: ReasonOwnershipLost}
+	}
+	if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+		return Result{}, err
 	}
 	auditReason := audit.ReasonResumeRetry
 	if record.Binding.Pending.Phase == string(sentryapi.OperationPlanned) {
@@ -1128,6 +1182,9 @@ func (e *Engine) continueAdoption(ctx context.Context, input Input, record bindi
 	if err != nil || remote.Identity != record.Binding.ExternalIdentity || remote.Marker != nil || remote.RegionalEvidence != nil {
 		return Result{}, &Error{Reason: ReasonOwnershipLost, cause: err}
 	}
+	if err := e.authorizeAdoption(ctx, input, remote); err != nil {
+		return Result{}, err
+	}
 	updater, ok := e.Adapter.(RegionalOwnershipAdapter)
 	if !ok {
 		return Result{}, &Error{Reason: ReasonInvalidState, cause: errors.New("project adapter does not support adoption")}
@@ -1152,6 +1209,21 @@ func (e *Engine) continueAdoption(ctx context.Context, input Input, record bindi
 		return Result{}, err
 	}
 	return e.completeAdoption(ctx, record, remote)
+}
+
+func (e *Engine) authorizeAdoption(ctx context.Context, input Input, remote RemoteProject) error {
+	if e.PlatformPolicy == nil || input.Project == nil || remote.Identity == "" || remote.Slug != input.Project.Name {
+		return &Error{Reason: ReasonInvalidState, cause: policy.ErrAuthorizationDenied}
+	}
+	teamAdapter, ok := e.Adapter.(AdoptionTeamAdapter)
+	if !ok {
+		return &Error{Reason: ReasonInvalidState, cause: policy.ErrAuthorizationDenied}
+	}
+	remoteTeams, err := teamAdapter.ListProjectTeams(ctx, input.Connection.Organization, remote.Slug)
+	if err != nil {
+		return err
+	}
+	return e.PlatformPolicy.AuthorizeAdoption(input.Project.Namespace, input.Project.Spec.Team, remoteTeams)
 }
 
 func (e *Engine) completeAdoption(ctx context.Context, record binding.BindingRecord, remote RemoteProject) (Result, error) {

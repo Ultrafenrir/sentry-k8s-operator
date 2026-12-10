@@ -53,9 +53,8 @@ type Decision struct {
 	ConsumeDSN bool
 }
 
-// Evaluate derives capabilities from the namespaced SentryProject. Kubernetes RBAC is the
-// authorization boundary for creating and updating projects; the connection does not maintain
-// a second namespace or team allowlist.
+// Evaluate derives non-secret capabilities after the platform authorization layer has approved
+// the connection, namespace, teams, and any credential destinations.
 func Evaluate(namespace string, project sentryv1alpha1.SentryProjectSpec, connection sentryv1alpha1.SentryConnectionSpec) (Decision, error) {
 	if namespace == "" || project.Team == "" {
 		return Decision{}, &Error{Kind: ErrorProjectInvalid}

@@ -69,6 +69,21 @@ func TestHTTPAdapterMatchesSourceDerivedCreateContract(t *testing.T) {
 	}
 }
 
+func TestHTTPAdapterListsRemoteTeamsForAdoptionEvidence(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/0/projects/company/checkout/teams/" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`[{"id":"1","slug":"payments"},{"id":"2","slug":"payments-platform"}]`))
+	}))
+	defer server.Close()
+	teams, err := (&HTTPAdapter{Client: testHTTPClient(t, server)}).ListProjectTeams(context.Background(), "company", "checkout")
+	if err != nil || len(teams) != 2 || teams[0] != "payments" || teams[1] != "payments-platform" {
+		t.Fatalf("teams=%v err=%v", teams, err)
+	}
+}
+
 func TestManagedProjectNameChangesWithDisplayNamePrefix(t *testing.T) {
 	marker := binding.Marker{Origin: "managed", Owner: "sko-live", ManagedBy: "sentry-operator"}
 	initial, err := managedProjectName(CreateRequest{Slug: "proof-20261127-1530", DisplayName: "Proof clean install 2026-11-27 15:30", Marker: marker})

@@ -2,7 +2,30 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "replicaCount", "resources", "sentryConnection", "controllerMonitoring"],
+  "required": ["image", "replicaCount", "resources", "sentryConnection", "authorization", "controllerMonitoring"],
+	"$defs": {
+		"credentialGrant": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["secretName", "key", "purposes", "destinations"],
+			"properties": {
+				"secretName": {"type": "string", "minLength": 1},
+				"key": {"type": "string", "minLength": 1},
+				"purposes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["ProjectSecurityToken", "HTTPSymbolPassword", "S3SymbolAccessKey", "S3SymbolSecretKey", "GCSSymbolPrivateKey", "UptimeHeader", "UptimeBody"]}},
+				"destinations": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+			}
+		},
+		"grant": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["allowedTeams"],
+			"properties": {
+				"allowedTeams": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+				"allowProjectAdoption": {"type": "boolean"},
+				"credentials": {"type": "array", "items": {"$ref": "#/$defs/credentialGrant"}}
+			}
+		}
+	},
   "properties": {
     "image": {
       "type": "object",
@@ -25,6 +48,20 @@
         "spec": {"type": "object"}
       }
     },
+	"authorization": {
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"allowedTeams": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+			"allowProjectAdoption": {"type": "boolean"},
+			"credentials": {"type": "array", "items": {"$ref": "#/$defs/credentialGrant"}},
+			"namespaceGrants": {
+				"type": "object",
+				"additionalProperties": {"$ref": "#/$defs/grant"}
+			}
+		},
+		"required": ["allowedTeams", "allowProjectAdoption", "credentials", "namespaceGrants"]
+	},
     "controllerMonitoring": {
       "type": "object",
       "additionalProperties": false,
